@@ -30,10 +30,16 @@ if [ -f /opt/avelix-shield/xdp_ddos.bpf.c ] && command -v clang >/dev/null 2>&1;
   (cd /opt/avelix-shield && $SUDO make)
 fi
 
-if [ -f /opt/avelix-shield/xdp_ddos.bpf.o ] && ! ip link show dev "$IFACE" 2>/dev/null | grep -q "xdp"; then
-  if command -v bpftool >/dev/null 2>&1 || [ -x /usr/local/sbin/bpftool ]; then
-    (cd /opt/avelix-shield && $SUDO make attach || true)
+if ! ip link show dev "$IFACE" 2>/dev/null | grep -q "xdp"; then
+  if [ -f /opt/avelix-shield/xdp_ddos.bpf.o ]; then
+    if command -v bpftool >/dev/null 2>&1 || [ -x /usr/local/sbin/bpftool ] || [ -x /usr/sbin/bpftool ]; then
+      # Clear any stale pinned directory before fresh loadall; seed allowed_ports + allow_v4 BEFORE attaching XDP
+      $SUDO rm -rf /sys/fs/bpf/shirudo
+      (cd /opt/avelix-shield && $SUDO make attach || true)
+    fi
   fi
+elif [ -d /sys/fs/bpf/shirudo ] && [ -f /opt/avelix-shield/seed-bpf-maps.py ]; then
+  $SUDO python3 /opt/avelix-shield/seed-bpf-maps.py || true
 fi
 
 echo "[Shirudo Install] Setup completed for /opt/avelix-shield (iface=${IFACE})."
