@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Seed Shirudo BPF maps (allowed_ports, allow_v4, cfg_map) BEFORE XDP attach to prevent lockout."""
+"""Snapshot & seed Shirudo BPF maps (allowed_ports, allow_v4, cfg_map) before/after XDP attach."""
 
+import argparse
 import glob
 import json
 import os
@@ -13,6 +14,7 @@ import urllib.parse
 
 PIN_DIR = os.environ.get("PIN_DIR", "/sys/fs/bpf/shirudo")
 ENV_FILE = os.environ.get("AVELIX_ENV_FILE", "/etc/avelix-shield/.env")
+SNAPSHOT_FILE = os.environ.get("AVELIX_PORT_SNAPSHOT", "/var/lib/avelix/ports-snapshot.json")
 
 
 def find_bpftool():
@@ -139,32 +141,93 @@ def detect_admin_ips(hub_url: str) -> set[str]:
     return valid
 
 
-def main():
-    bpftool = find_bpftool()
-    if not bpftool or not os.path.isdir(PIN_DIR):
-        raise SystemExit(0)
-
-    env = load_env()
+def collect_target_ports(env: dict[str, str]) -> set[tuple[int, int]]:
     shield_type = env.get("AVELIX_SHIELD_TYPE", "API")
-    target_port = 0
     try:
         target_port = int(env.get("AVELIX_TARGET_PORT", "443"))
     except ValueError:
         target_port = 443
 
-    ports_to_allow: set[tuple[int, int]] = set()
+    ports: set[tuple[int, int]] = set()
     for p in detect_ssh_ports():
-        ports_to_allow.add((p, 6))
+        ports.add((p, 6))
     if 1 <= target_port <= 65535:
-        ports_to_allow.add((target_port, 6))
-        ports_to_allow.add((target_port, 17))
+        ports.add((target_port, 6))
+        ports.add((target_port, 17))
     if shield_type == "API":
-        ports_to_allow.add((80, 6))
-        ports_to_allow.add((443, 6))
-        ports_to_allow.add((443, 17))
+        ports.add((80, 6))
+        ports.add((443, 6))
+        ports.add((443, 17))
     for p, proto in detect_listening_ports():
-        ports_to_allow.add((p, proto))
+        ports.add((p, proto))
 
+    if os.path.exists(SNAPSHOT_FILE):
+        try:
+            with open(SNAPSHOT_FILE, "r", encoding="utf-8") as fh:
+                snap = json.load(fh)
+            for item in snap.get("ports", []):
+                ports.add((int(item["port"]), int(item["proto"])))
+        except Exception:
+            pass
+    return ports
+
+
+def save_snapshot(ports: set[tuple[int, int]]):
+    os.makedirs(os.path.dirname(SNAPSHOT_FILE), exist_ok=True)
+    payload = {
+        "ports": [{"port": p, "proto": pr} for p, pr in sorted(ports)],
+    }
+    with open(SNAPSHOT_FILE, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+
+
+def ensure_firewall_allows(ports: set[tuple[int, int]]):
+    # Ensure ufw/iptables never blocks snapshotted open ports if active with default DROP
+    ufw = shutil.which("ufw")
+    if ufw:
+        try:
+            st = subprocess.check_output([ufw, "status"], text=True, timeout=3)
+            if "Status: active" in st:
+                for p, proto in sorted(ports):
+                    pr_name = "tcp" if proto == 6 else "udp"
+                    subprocess.run([ufw, "allow", f"{p}/{pr_name}"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+    ipt = shutil.which("iptables")
+    if ipt:
+        try:
+            out = subprocess.check_output([ipt, "-S", "INPUT"], text=True, timeout=3)
+            if "-P INPUT DROP" in out:
+                for p, proto in sorted(ports):
+                    pr_name = "tcp" if proto == 6 else "udp"
+                    chk = subprocess.run([ipt, "-C", "INPUT", "-p", pr_name, "--dport", str(p), "-j", "ACCEPT"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if chk.returncode != 0:
+                        subprocess.run([ipt, "-I", "INPUT", "1", "-p", pr_name, "--dport", str(p), "-j", "ACCEPT"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--snapshot", action="store_true", help="Only snapshot current listening ports before service changes")
+    args = parser.parse_args()
+
+    env = load_env()
+    ports_to_allow = collect_target_ports(env)
+
+    if args.snapshot:
+        save_snapshot(ports_to_allow)
+        print(json.dumps({"snapshotPorts": sorted([f"{p}/{'tcp' if pr == 6 else 'udp'}" for p, pr in ports_to_allow])}))
+        return
+
+    save_snapshot(ports_to_allow)
+    ensure_firewall_allows(ports_to_allow)
+
+    bpftool = find_bpftool()
+    if not bpftool or not os.path.isdir(PIN_DIR):
+        raise SystemExit(0)
+
+    shield_type = env.get("AVELIX_SHIELD_TYPE", "API")
     allowed_map = os.path.join(PIN_DIR, "allowed_ports")
     if os.path.exists(allowed_map):
         for port, proto in sorted(ports_to_allow):
@@ -206,7 +269,7 @@ def main():
             300,              # global_icmp_pps
             150,              # global_icmp_burst
             enforce_mc,       # enforce_tcpshield_mc
-            1,                # enable_closed_port_drop (safe now that SSH/target/open ports are seeded!)
+            1,                # enable_closed_port_drop (safe after SSH/target/open ports seeded)
             0, 0, 0, 0, 0, 0,
         )
         run_bpftool(
@@ -218,7 +281,7 @@ def main():
             ],
         )
 
-    print(json.dumps({"seededPorts": sorted([f"{p}/{ 'tcp' if pr == 6 else 'udp' }" for p, pr in ports_to_allow])}))
+    print(json.dumps({"seededPorts": sorted([f"{p}/{'tcp' if pr == 6 else 'udp'}" for p, pr in ports_to_allow])}))
 
 
 if __name__ == "__main__":
