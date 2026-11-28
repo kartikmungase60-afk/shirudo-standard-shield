@@ -1,5 +1,5 @@
 CLANG ?= clang
-BPFTOOL ?= bpftool
+BPFTOOL ?= $(or $(shell command -v bpftool 2>/dev/null),$(wildcard /usr/local/sbin/bpftool),$(wildcard /usr/sbin/bpftool),bpftool)
 ARCH := $(shell uname -m | sed 's/x86_64/x86/' | sed 's/aarch64/arm64/')
 MULTIARCH_INC := $(if $(wildcard /usr/include/$(shell uname -m)-linux-gnu),-I/usr/include/$(shell uname -m)-linux-gnu,)
 PIN_DIR ?= /sys/fs/bpf/shirudo
@@ -21,6 +21,7 @@ verify: xdp_ddos.bpf.o
 attach: xdp_ddos.bpf.o
 	mkdir -p $(PIN_DIR)
 	$(BPFTOOL) prog loadall xdp_ddos.bpf.o $(PIN_DIR) pinmaps $(PIN_DIR)
+	@if [ -f seed-bpf-maps.py ]; then python3 seed-bpf-maps.py; fi
 	ip link set dev $(IFACE) xdpdrv pinned $(PIN_DIR)/xdp_ddos_shield || ip link set dev $(IFACE) xdpgeneric pinned $(PIN_DIR)/xdp_ddos_shield
 	tc qdisc replace dev $(IFACE) clsact
 	tc filter replace dev $(IFACE) egress bpf da pinned $(PIN_DIR)/tc_egress_track
