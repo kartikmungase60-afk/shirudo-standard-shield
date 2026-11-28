@@ -289,7 +289,8 @@ int xdp_ddos_shield(struct xdp_md *ctx)
     __u32 g_udp_kbps    = (cfg && cfg->global_udp_kbps)   ? cfg->global_udp_kbps   : 4096U;
     __u32 g_icmp_pps    = (cfg && cfg->global_icmp_pps)   ? cfg->global_icmp_pps   : 200U;
     __u32 g_icmp_burst  = (cfg && cfg->global_icmp_burst) ? cfg->global_icmp_burst : 100U;
-    __u8  enforce_tcps  = cfg ? cfg->enforce_tcpshield_mc : 1;
+    __u8  enforce_tcps  = cfg ? cfg->enforce_tcpshield_mc : 0;
+    __u8  enforce_ports = cfg ? cfg->enable_closed_port_drop : 0;
 
     if (h_proto != bpf_htons(ETH_P_IP)) {
         count_stat(STAT_PASS, pkt_len);
@@ -486,10 +487,12 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             return XDP_PASS;
         }
 
-        struct port_key pkey = { .port = dport, .protocol = IPPROTO_UDP };
-        if (!bpf_map_lookup_elem(&allowed_ports, &pkey)) {
-            count_stat(STAT_CLOSED_PORT_DROP, pkt_len);
-            return XDP_DROP;
+        if (enforce_ports) {
+            struct port_key pkey = { .port = dport, .protocol = IPPROTO_UDP };
+            if (!bpf_map_lookup_elem(&allowed_ports, &pkey)) {
+                count_stat(STAT_CLOSED_PORT_DROP, pkt_len);
+                return XDP_DROP;
+            }
         }
 
         if (!consume_bucket(TB_CLASS_UDP, g_udp_pps, g_udp_burst, g_udp_kbps, pkt_len, now)) {
@@ -504,7 +507,7 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             }
         }
 
-        if (dport < EPHEMERAL_PORT_MIN) {
+        if (enforce_ports && dport < EPHEMERAL_PORT_MIN) {
             struct port_key pkey = { .port = dport, .protocol = IPPROTO_TCP };
             if (!bpf_map_lookup_elem(&allowed_ports, &pkey)) {
                 count_stat(STAT_CLOSED_PORT_DROP, pkt_len);
