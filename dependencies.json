@@ -1,0 +1,99 @@
+{
+  "name": "shirudo-standard-shield",
+  "version": "1.0.0",
+  "description": "Shirudo Standard Shield eBPF/XDP + TC Egress Tracker & Avelix Local AI Runtime Dependencies",
+  "targetPath": "/opt/avelix-shield",
+  "requiredBinaries": [
+    "curl",
+    "jq",
+    "git",
+    "python3",
+    "clang",
+    "make",
+    "bpftool",
+    "ip",
+    "tc",
+    "sqlite3"
+  ],
+  "packages": {
+    "debian": [
+      "curl",
+      "jq",
+      "git",
+      "python3",
+      "python3-pip",
+      "clang",
+      "llvm",
+      "libbpf-dev",
+      "build-essential",
+      "make",
+      "pkg-config",
+      "iproute2",
+      "ethtool",
+      "sqlite3",
+      "iptables",
+      "ca-certificates"
+    ],
+    "debianKernelOptional": [
+      "bpftool",
+      "linux-tools-common",
+      "linux-tools-generic",
+      "linux-headers-generic"
+    ],
+    "rhel": [
+      "curl",
+      "jq",
+      "git",
+      "python3",
+      "python3-pip",
+      "clang",
+      "llvm",
+      "libbpf-devel",
+      "bpftool",
+      "make",
+      "gcc",
+      "iproute",
+      "iproute-tc",
+      "ethtool",
+      "sqlite",
+      "iptables",
+      "ca-certificates"
+    ],
+    "alpine": [
+      "bash",
+      "curl",
+      "jq",
+      "git",
+      "python3",
+      "py3-pip",
+      "clang",
+      "llvm",
+      "libbpf-dev",
+      "bpftool",
+      "build-base",
+      "iproute2",
+      "ethtool",
+      "sqlite",
+      "iptables",
+      "ca-certificates"
+    ]
+  },
+  "optionalBuildPackages": {
+    "debian": ["golang-go"],
+    "rhel": ["golang"],
+    "alpine": ["go"]
+  },
+  "localAi": {
+    "agentEntrypoint": "/usr/local/bin/avelix-shield-agent",
+    "envFile": "/etc/avelix-shield/.env",
+    "sqliteBufferDb": "/var/lib/avelix/buffer.db",
+    "healthUrl": "http://127.0.0.1:19090/health",
+    "installCommand": "bash install-deps.sh && bash install.sh",
+    "verifyCommand": "python3 -c \"import sqlite3, urllib.request, json; print('runtime-ok')\""
+  },
+  "installCommands": [
+    "chmod +x install-deps.sh install.sh",
+    "./install-deps.sh",
+    "./install.sh"
+  ]
+}
