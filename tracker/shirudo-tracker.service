@@ -1,0 +1,15 @@
+[Unit]
+Description=Shirudo eBPF/XDP + TC DDoS Shield & Attack Tracker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/shirudo-tracker
+Restart=always
+RestartSec=2
+LimitMEMLOCK=infinity
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target
