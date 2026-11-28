@@ -360,8 +360,19 @@ def sync_loop(conn):
             backoff = min(backoff * 2, 30)
 
 
+def sync_bpf_maps():
+    seeder = "/opt/avelix-shield/seed-bpf-maps.py"
+    if os.path.isdir("/sys/fs/bpf/shirudo") and os.path.isfile(seeder):
+        try:
+            subprocess.run(["python3", seeder], check=False, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
+
 def collector_loop(conn, iface):
     global LAST_FRAME
+    sync_bpf_maps()
+    last_seed_mono = time.monotonic()
     prev_rx = prev_pass = prev_drop = None
     prev_cpu_tot, prev_cpu_idle = read_cpu_sample()
     prev_net_rx, prev_net_tx = read_net_bytes(iface)
@@ -370,6 +381,9 @@ def collector_loop(conn, iface):
         time.sleep(2)
         now = int(time.time())
         now_mono = time.monotonic()
+        if now_mono - last_seed_mono >= 30.0:
+            sync_bpf_maps()
+            last_seed_mono = now_mono
         dt = max(now_mono - prev_mono, 0.5)
         prev_mono = now_mono
 
