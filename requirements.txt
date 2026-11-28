@@ -1,0 +1,3 @@
+# AvelixShield Local Agent & Telemetry Dependencies
+# Runtime: Python 3.8+ standard library (sqlite3, urllib.request, http.server, json, threading)
+# No third-party PyPI packages are required to avoid system-python conflicts on minimal VPS hosts.
