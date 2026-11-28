@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Seed Shirudo BPF maps (allowed_ports, allow_v4, cfg_map) BEFORE XDP attach to prevent lockout."""
+
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import urllib.parse
+
+PIN_DIR = os.environ.get("PIN_DIR", "/sys/fs/bpf/shirudo")
+ENV_FILE = os.environ.get("AVELIX_ENV_FILE", "/etc/avelix-shield/.env")
+
+
+def find_bpftool():
+    for candidate in [
+        shutil.which("bpftool"),
+        "/usr/local/sbin/bpftool",
+        "/usr/sbin/bpftool",
+        "/sbin/bpftool",
+    ]:
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def load_env():
+    env = {}
+    if os.path.exists(ENV_FILE):
+        with open(ENV_FILE, "r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    for k in ["AVELIX_HUB_URL", "AVELIX_SHIELD_TYPE", "AVELIX_TARGET_PORT"]:
+        if os.environ.get(k):
+            env[k] = os.environ[k].strip()
+    return env
+
+
+def hex_bytes(raw: bytes) -> list[str]:
+    return [f"{b:02x}" for b in raw]
+
+
+def run_bpftool(bpftool, args):
+    subprocess.run([bpftool, *args], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def detect_ssh_ports() -> set[int]:
+    ports = {22}
+    for path in ["/etc/ssh/sshd_config", *sorted(glob.glob("/etc/ssh/sshd_config.d/*.conf"))]:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    m = re.match(r"^\s*Port\s+(\d+)", line, re.IGNORECASE)
+                    if m:
+                        p = int(m.group(1))
+                        if 1 <= p <= 65535:
+                            ports.add(p)
+        except OSError:
+            pass
+    try:
+        out = subprocess.check_output(["ss", "-H", "-ltnp"], text=True, timeout=3)
+        for line in out.splitlines():
+            if "sshd" in line:
+                parts = line.split()
+                if len(parts) >= 4:
+                    m = re.search(r":(\d+)$", parts[3])
+                    if m:
+                        ports.add(int(m.group(1)))
+    except Exception:
+        pass
+    return ports
+
+
+def detect_listening_ports() -> list[tuple[int, int]]:
+    results = []
+    for flag, proto in [("-ltn", 6), ("-lun", 17)]:
+        try:
+            out = subprocess.check_output(["ss", "-H", flag], text=True, timeout=3)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                local = parts[3]
+                if local.startswith("127.") or local.startswith("[::1]"):
+                    continue
+                m = re.search(r":(\d+)$", local)
+                if m:
+                    p = int(m.group(1))
+                    if 1 <= p < 32768:
+                        results.append((p, proto))
+        except Exception:
+            pass
+    return results
+
+
+def detect_admin_ips(hub_url: str) -> set[str]:
+    ips = set()
+    for var in ["SSH_CLIENT", "SSH_CONNECTION"]:
+        val = os.environ.get(var, "").strip()
+        if val:
+            ips.add(val.split()[0])
+    try:
+        out = subprocess.check_output(
+            ["ss", "-H", "-tn", "state", "established", "(", "sport", "=", ":22", ")"],
+            text=True,
+            timeout=3,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 4:
+                ip = re.sub(r":\d+$", "", parts[3]).strip("[]")
+                if ip.startswith("::ffff:"):
+                    ip = ip[7:]
+                ips.add(ip)
+    except Exception:
+        pass
+    if hub_url:
+        try:
+            host = urllib.parse.urlparse(hub_url).hostname
+            if host:
+                for res in socket.getaddrinfo(host, None, socket.AF_INET):
+                    ips.add(res[4][0])
+        except Exception:
+            pass
+    valid = set()
+    for ip in ips:
+        try:
+            socket.inet_aton(ip)
+            valid.add(ip)
+        except OSError:
+            pass
+    return valid
+
+
+def main():
+    bpftool = find_bpftool()
+    if not bpftool or not os.path.isdir(PIN_DIR):
+        raise SystemExit(0)
+
+    env = load_env()
+    shield_type = env.get("AVELIX_SHIELD_TYPE", "API")
+    target_port = 0
+    try:
+        target_port = int(env.get("AVELIX_TARGET_PORT", "443"))
+    except ValueError:
+        target_port = 443
+
+    ports_to_allow: set[tuple[int, int]] = set()
+    for p in detect_ssh_ports():
+        ports_to_allow.add((p, 6))
+    if 1 <= target_port <= 65535:
+        ports_to_allow.add((target_port, 6))
+        ports_to_allow.add((target_port, 17))
+    if shield_type == "API":
+        ports_to_allow.add((80, 6))
+        ports_to_allow.add((443, 6))
+        ports_to_allow.add((443, 17))
+    for p, proto in detect_listening_ports():
+        ports_to_allow.add((p, proto))
+
+    allowed_map = os.path.join(PIN_DIR, "allowed_ports")
+    if os.path.exists(allowed_map):
+        for port, proto in sorted(ports_to_allow):
+            key = struct.pack("<HBB", port, proto, 0)
+            run_bpftool(
+                bpftool,
+                ["map", "update", "pinned", allowed_map, "key", "hex", *hex_bytes(key), "value", "hex", "01"],
+            )
+
+    allow_map = os.path.join(PIN_DIR, "allow_v4")
+    if os.path.exists(allow_map):
+        for ip in sorted(detect_admin_ips(env.get("AVELIX_HUB_URL", ""))):
+            key = struct.pack("<I", 32) + socket.inet_aton(ip)
+            run_bpftool(
+                bpftool,
+                ["map", "update", "pinned", allow_map, "key", "hex", *hex_bytes(key), "value", "hex", "01"],
+            )
+
+    cfg_map = os.path.join(PIN_DIR, "cfg_map")
+    if os.path.exists(cfg_map):
+        enforce_mc = 1 if shield_type == "Plugin" else 0
+        # Match struct shield_cfg (80 bytes) in xdp_ddos.h
+        cfg_bytes = struct.pack(
+            "<QQIIIIIIIIIIIIIIBB6B",
+            120_000_000_000,  # ban_ttl_ns
+            180_000_000_000,  # flow_ttl_ns
+            120,              # ban_syn_pps
+            300,              # ban_udp_pps
+            60,               # ban_icmp_pps
+            3000,             # ban_total_pps
+            15,               # ban_malformed_pps
+            500,              # soft_udp_pps
+            2048,             # soft_udp_kbps
+            3000,             # global_syn_pps
+            1500,             # global_syn_burst
+            2000,             # global_udp_pps
+            1000,             # global_udp_burst
+            8192,             # global_udp_kbps
+            300,              # global_icmp_pps
+            150,              # global_icmp_burst
+            enforce_mc,       # enforce_tcpshield_mc
+            1,                # enable_closed_port_drop (safe now that SSH/target/open ports are seeded!)
+            0, 0, 0, 0, 0, 0,
+        )
+        run_bpftool(
+            bpftool,
+            [
+                "map", "update", "pinned", cfg_map,
+                "key", "hex", "00", "00", "00", "00",
+                "value", "hex", *hex_bytes(cfg_bytes),
+            ],
+        )
+
+    print(json.dumps({"seededPorts": sorted([f"{p}/{ 'tcp' if pr == 6 else 'udp' }" for p, pr in ports_to_allow])}))
+
+
+if __name__ == "__main__":
+    main()
