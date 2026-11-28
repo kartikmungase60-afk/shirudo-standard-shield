@@ -115,8 +115,9 @@ struct shield_cfg {
     __u32 global_udp_kbps;
     __u32 global_icmp_pps;
     __u32 global_icmp_burst;
-    __u8  enforce_tcpshield_mc; /* 1 = restrict 25565:25568 to ALLOW_TCPSHIELD_PROXY */
-    __u8  pad[7];
+    __u8  enforce_tcpshield_mc;    /* 1 = restrict 25565:25568 to ALLOW_TCPSHIELD_PROXY */
+    __u8  enable_closed_port_drop; /* 1 = enforce allowed_ports allowlist */
+    __u8  pad[6];
 };
 
 #endif /* XDP_DDOS_H */
