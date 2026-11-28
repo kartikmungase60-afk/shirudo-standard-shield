@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""AvelixShield local DDoS telemetry collector & offline-buffered SQLite WAL sync agent."""
+
+import http.client
+import http.server
+import json
+import os
+import socketserver
+import sqlite3
+import subprocess
+import threading
+import time
+import urllib.parse
+
+DEFAULT_ENV_FILE = "/etc/avelix-shield/.env"
+DEFAULT_DB_PATH = "/var/lib/avelix/buffer.db"
+DEFAULT_LISTEN_HOST = "127.0.0.1"
+DEFAULT_LISTEN_PORT = 19090
+
+STATE_LOCK = threading.Lock()
+LAST_FRAME = {}
+LAST_SYNC_AT = 0
+LAST_ERR = ""
+
+
+def load_config():
+    env_map = {}
+    env_path = os.environ.get("AVELIX_ENV_FILE", DEFAULT_ENV_FILE)
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                env_map[k.strip()] = v.strip().strip('"').strip("'")
+
+    def get(key, default=""):
+        val = os.environ.get(key, "").strip()
+        return val if val else env_map.get(key, default).strip()
+
+    return {
+        "hub_url": get("AVELIX_HUB_URL").rstrip("/"),
+        "api_key": get("AVELIX_API_KEY"),
+        "shield_type": get("AVELIX_SHIELD_TYPE", "API"),
+        "target_port": get("AVELIX_TARGET_PORT", "443"),
+        "db_path": get("AVELIX_BUFFER_DB", DEFAULT_DB_PATH) or DEFAULT_DB_PATH,
+    }
+
+
+def detect_iface():
+    if os.environ.get("AVELIX_IFACE"):
+        return os.environ["AVELIX_IFACE"]
+    try:
+        out = subprocess.check_output(["ip", "route", "show", "default"], text=True, timeout=3)
+        for line in out.splitlines():
+            parts = line.split()
+            if "dev" in parts:
+                idx = parts.index("dev")
+                if idx + 1 < len(parts):
+                    return parts[idx + 1]
+    except Exception:
+        pass
+    return "eth0"
+
+
+def check_xdp_attached(iface):
+    try:
+        out = subprocess.check_output(["ip", "link", "show", "dev", iface], text=True, timeout=3)
+        return "xdp" in out
+    except Exception:
+        return False
+
+
+def check_tc_attached(iface):
+    try:
+        out = subprocess.check_output(["tc", "filter", "show", "dev", iface, "egress"], text=True, timeout=3)
+        return ("tc_udp_egress" in out) or ("tc_egress_track" in out) or ("bpf" in out)
+    except Exception:
+        return False
+
+
+def check_kernel_tuned():
+    try:
+        with open("/proc/sys/net/ipv4/tcp_syncookies", "r", encoding="utf-8") as fh:
+            return fh.read().strip() == "1"
+    except Exception:
+        return False
+
+
+def read_cpu_sample():
+    try:
+        with open("/proc/stat", "r", encoding="utf-8") as fh:
+            line = fh.readline().strip()
+        parts = [int(x) for x in line.split()[1:]]
+        idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+        return sum(parts), idle
+    except Exception:
+        return 0, 0
+
+
+def read_mem_bytes():
+    total_kb = avail_kb = 0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+        total = total_kb * 1024
+        used = max(total - avail_kb * 1024, 0)
+        return used, total
+    except Exception:
+        return 0, 0
+
+
+def read_disk_bytes():
+    try:
+        st = os.statvfs("/")
+        total = st.f_blocks * st.f_frsize
+        used = max((st.f_blocks - st.f_bavail) * st.f_frsize, 0)
+        return used, total
+    except Exception:
+        return 0, 0
+
+
+def read_net_bytes(iface):
+    base = f"/sys/class/net/{iface}/statistics"
+    try:
+        with open(base + "/rx_bytes", "r", encoding="utf-8") as fh:
+            rx_b = int(fh.read().strip())
+        with open(base + "/tx_bytes", "r", encoding="utf-8") as fh:
+            tx_b = int(fh.read().strip())
+        return rx_b, tx_b
+    except Exception:
+        return 0, 0
+
+
+def parse_hex_bytes(arr):
+    if isinstance(arr, list):
+        return bytes(int(x, 16) for x in arr)
+    return b""
+
+
+def dump_bpf_json(path):
+    try:
+        out = subprocess.check_output(["bpftool", "-j", "map", "dump", "pinned", path], text=True, timeout=3)
+        return json.loads(out)
+    except Exception:
+        return []
+
+
+def read_shirudo_xdp_stats():
+    pin_xdp = "/sys/fs/bpf/shirudo_xdp"
+    pin_leg = "/sys/fs/bpf/shirudo"
+    if os.path.exists(pin_xdp + "/stats"):
+        mode = "shirudo_xdp"
+        rows = dump_bpf_json(pin_xdp + "/stats")
+    elif os.path.exists(pin_leg + "/stats"):
+        mode = "shirudo"
+        rows = dump_bpf_json(pin_leg + "/stats")
+    else:
+        return "none", {}, []
+
+    totals = {}
+    for row in rows:
+        kbytes = parse_hex_bytes(row.get("key", []))
+        if len(kbytes) >= 4:
+            idx = int.from_bytes(kbytes[:4], "little")
+        else:
+            continue
+        pkt_sum = 0
+        for cpu_entry in row.get("values", []):
+            vbytes = parse_hex_bytes(cpu_entry.get("value", []))
+            if len(vbytes) >= 8:
+                pkt_sum += int.from_bytes(vbytes[:8], "little")
+        totals[idx] = pkt_sum
+
+    bans = []
+    bl_path = (pin_xdp + "/blocked_v4") if mode == "shirudo_xdp" else (pin_leg + "/blacklist_v4")
+    reason_map_xdp = {
+        1: "BAN_DYNAMIC_PPS",
+        2: "BAN_DYNAMIC_SYN",
+        3: "BAN_DYNAMIC_UDP",
+        4: "BAN_STATIC",
+        5: "BAN_KERNEL_PPS",
+        6: "BAN_KERNEL_SYN",
+        7: "BAN_KERNEL_UDP",
+    }
+    reason_map_leg = {
+        1: "BAN_SYN_FLOOD",
+        2: "BAN_UDP_FLOOD",
+        3: "BAN_ICMP_FLOOD",
+        4: "BAN_TOTAL_PPS",
+        5: "BAN_MALFORMED",
+    }
+    for row in dump_bpf_json(bl_path)[:50]:
+        kbytes = parse_hex_bytes(row.get("key", []))
+        vbytes = parse_hex_bytes(row.get("value", []))
+        if len(kbytes) == 4 and len(vbytes) >= 20:
+            ip_str = ".".join(str(b) for b in kbytes)
+            drops = int.from_bytes(vbytes[8:16], "little")
+            reason_id = int.from_bytes(vbytes[16:20], "little")
+            rmap = reason_map_xdp if mode == "shirudo_xdp" else reason_map_leg
+            bans.append({"ip": ip_str, "reason": rmap.get(reason_id, "BAN_XDP"), "drops": drops})
+
+    return mode, totals, bans
+
+
+def init_db(db_path):
+    os.makedirs(os.path.dirname(db_path), mode=0o700, exist_ok=True)
+    conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS hub_sync_frames (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, payload TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS hub_sync_audits (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, payload TEXT NOT NULL)"
+    )
+    conn.commit()
+    return conn
+
+
+DB_LOCK = threading.Lock()
+
+
+def enqueue_frame(conn, frame):
+    raw = json.dumps(frame, separators=(",", ":"))
+    with DB_LOCK:
+        conn.execute("INSERT INTO hub_sync_frames (ts, payload) VALUES (?, ?)", (frame["timestamp"], raw))
+        conn.execute("DELETE FROM hub_sync_frames WHERE id NOT IN (SELECT id FROM hub_sync_frames ORDER BY id DESC LIMIT 2000)")
+        conn.commit()
+
+
+def enqueue_audit(conn, audit):
+    raw = json.dumps(audit, separators=(",", ":"))
+    with DB_LOCK:
+        conn.execute("INSERT INTO hub_sync_audits (ts, payload) VALUES (?, ?)", (audit["timestamp"], raw))
+        conn.execute("DELETE FROM hub_sync_audits WHERE id NOT IN (SELECT id FROM hub_sync_audits ORDER BY id DESC LIMIT 2000)")
+        conn.commit()
+
+
+_HTTP_CONN_LOCK = threading.Lock()
+_HTTP_CONN = None
+_HTTP_HOST = None
+
+
+def post_ingest_keepalive(hub_url, api_key, body):
+    global _HTTP_CONN, _HTTP_HOST
+    parsed = urllib.parse.urlparse(hub_url)
+    host = parsed.netloc
+    path = (parsed.path.rstrip("/") or "") + "/api/v1/ddos/ingest"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + api_key,
+        "User-Agent": "AvelixShield-Agent/1.1",
+        "Connection": "keep-alive",
+    }
+    with _HTTP_CONN_LOCK:
+        for attempt in range(2):
+            if _HTTP_CONN is None or _HTTP_HOST != (parsed.scheme, host):
+                if _HTTP_CONN is not None:
+                    try:
+                        _HTTP_CONN.close()
+                    except Exception:
+                        pass
+                if parsed.scheme == "https":
+                    _HTTP_CONN = http.client.HTTPSConnection(host, timeout=8)
+                else:
+                    _HTTP_CONN = http.client.HTTPConnection(host, timeout=8)
+                _HTTP_HOST = (parsed.scheme, host)
+            try:
+                _HTTP_CONN.request("POST", path, body=body, headers=headers)
+                resp = _HTTP_CONN.getresponse()
+                resp.read()
+                if resp.status < 200 or resp.status >= 300:
+                    raise RuntimeError(f"hub HTTP {resp.status}")
+                return
+            except Exception:
+                try:
+                    _HTTP_CONN.close()
+                except Exception:
+                    pass
+                _HTTP_CONN = None
+                if attempt == 1:
+                    raise
+
+
+def flush_batch(conn, cfg):
+    now = int(time.time())
+    with DB_LOCK:
+        f_rows = conn.execute("SELECT id, ts, payload FROM hub_sync_frames ORDER BY id ASC LIMIT 50").fetchall()
+        a_rows = conn.execute("SELECT id, ts, payload FROM hub_sync_audits ORDER BY id ASC LIMIT 100").fetchall()
+    if not f_rows and not a_rows:
+        return
+
+    frames = []
+    for _, ts, raw in f_rows:
+        f = json.loads(raw)
+        if now - ts > 8:
+            f["bufferedOffline"] = True
+        frames.append(f)
+
+    audits = []
+    for _, ts, raw in a_rows:
+        a = json.loads(raw)
+        if now - ts > 8:
+            a["bufferedOffline"] = True
+        audits.append(a)
+
+    body = json.dumps({"frames": frames, "auditLogs": audits}).encode("utf-8")
+    post_ingest_keepalive(cfg["hub_url"], cfg["api_key"], body)
+
+    with DB_LOCK:
+        if f_rows:
+            conn.execute("DELETE FROM hub_sync_frames WHERE id <= ?", (f_rows[-1][0],))
+        if a_rows:
+            conn.execute("DELETE FROM hub_sync_audits WHERE id <= ?", (a_rows[-1][0],))
+        conn.commit()
+
+
+def sync_loop(conn):
+    global LAST_SYNC_AT, LAST_ERR
+    backoff = 3
+    disconnected = False
+    while True:
+        cfg = load_config()
+        if not cfg["hub_url"] or not cfg["api_key"]:
+            time.sleep(5)
+            continue
+        try:
+            flush_batch(conn, cfg)
+            with STATE_LOCK:
+                LAST_ERR = ""
+                LAST_SYNC_AT = int(time.time())
+            if disconnected:
+                enqueue_audit(
+                    conn,
+                    {
+                        "timestamp": int(time.time()),
+                        "eventType": "sync",
+                        "vector": "Offline Buffer Sync",
+                        "rxPps": 0,
+                        "dropPps": 0,
+                        "autobanCount": 0,
+                        "bufferedOffline": True,
+                        "message": "Connectivity restored; replayed offline-buffered SQLite WAL metrics & audit trail.",
+                    },
+                )
+                disconnected = False
+            backoff = 3
+            time.sleep(3)
+        except Exception as exc:
+            with STATE_LOCK:
+                LAST_ERR = str(exc)
+            disconnected = True
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30)
+
+
+def collector_loop(conn, iface):
+    global LAST_FRAME
+    prev_rx = prev_pass = prev_drop = None
+    prev_cpu_tot, prev_cpu_idle = read_cpu_sample()
+    prev_net_rx, prev_net_tx = read_net_bytes(iface)
+    prev_mono = time.monotonic()
+    while True:
+        time.sleep(2)
+        now = int(time.time())
+        now_mono = time.monotonic()
+        dt = max(now_mono - prev_mono, 0.5)
+        prev_mono = now_mono
+
+        cpu_tot, cpu_idle = read_cpu_sample()
+        d_tot = cpu_tot - prev_cpu_tot
+        d_idle = cpu_idle - prev_cpu_idle
+        prev_cpu_tot, prev_cpu_idle = cpu_tot, cpu_idle
+        cpu_pct = round(max(0.0, min(100.0, (1.0 - (d_idle / d_tot)) * 100.0)), 1) if d_tot > 0 else 0.0
+
+        mem_used, mem_total = read_mem_bytes()
+        disk_used, disk_total = read_disk_bytes()
+        net_rx, net_tx = read_net_bytes(iface)
+        net_in_bps = round(max(net_rx - prev_net_rx, 0) / dt, 1)
+        net_out_bps = round(max(net_tx - prev_net_tx, 0) / dt, 1)
+        prev_net_rx, prev_net_tx = net_rx, net_tx
+
+        mode, t, bans = read_shirudo_xdp_stats()
+        if mode == "shirudo_xdp":
+            total_rx = t.get(0, 0)
+            syn_drop = t.get(3, 0) + t.get(8, 0) + t.get(10, 0)
+            udp_drop = t.get(4, 0) + t.get(15, 0) + t.get(16, 0)
+            icmp_drop = 0
+            malformed_drop = t.get(14, 0) + t.get(5, 0)
+            blacklist_drop = t.get(6, 0) + t.get(7, 0)
+            closed_drop = t.get(9, 0)
+            total_drop = syn_drop + udp_drop + malformed_drop + blacklist_drop + closed_drop
+            total_pass = max(total_rx - total_drop, 0)
+            autoban = len(bans)
+        elif mode == "shirudo":
+            total_rx = t.get(0, 0)
+            total_pass = t.get(1, 0) + t.get(2, 0) + t.get(3, 0)
+            malformed_drop = t.get(4, 0)
+            blacklist_drop = t.get(5, 0)
+            closed_drop = t.get(6, 0)
+            syn_drop = t.get(7, 0)
+            udp_drop = t.get(8, 0)
+            icmp_drop = t.get(9, 0)
+            total_drop = malformed_drop + blacklist_drop + closed_drop + syn_drop + udp_drop + icmp_drop + t.get(10, 0)
+            autoban = t.get(11, 0)
+        else:
+            total_rx = total_pass = total_drop = syn_drop = udp_drop = icmp_drop = 0
+            malformed_drop = blacklist_drop = closed_drop = autoban = 0
+
+        if prev_rx is not None:
+            rx_pps = max((total_rx - prev_rx) // 2, 0)
+            pass_pps = max((total_pass - prev_pass) // 2, 0)
+            drop_pps = max((total_drop - prev_drop) // 2, 0)
+        else:
+            rx_pps = pass_pps = drop_pps = 0
+        prev_rx, prev_pass, prev_drop = total_rx, total_pass, total_drop
+
+        frame = {
+            "timestamp": now,
+            "cpuCores": os.cpu_count() or 1,
+            "xdpAttached": check_xdp_attached(iface),
+            "tcAttached": check_tc_attached(iface),
+            "kernelTuningApplied": check_kernel_tuned(),
+            "resources": {
+                "cpuPercent": cpu_pct,
+                "memoryUsedBytes": mem_used,
+                "memoryTotalBytes": mem_total,
+                "diskUsedBytes": disk_used,
+                "diskTotalBytes": disk_total,
+                "netInBps": net_in_bps,
+                "netOutBps": net_out_bps,
+            },
+            "stats": {
+                "totalRx": total_rx,
+                "totalPass": total_pass,
+                "totalDrop": total_drop,
+                "rxPps": rx_pps,
+                "passPps": pass_pps,
+                "dropPps": drop_pps,
+                "synDrop": syn_drop,
+                "udpDrop": udp_drop,
+                "icmpDrop": icmp_drop,
+                "malformedDrop": malformed_drop,
+                "blacklistDrop": blacklist_drop,
+                "closedPortDrop": closed_drop,
+                "autobanEvents": autoban,
+            },
+            "activeBans": bans,
+            "bufferedOffline": False,
+        }
+        with STATE_LOCK:
+            LAST_FRAME = frame
+        enqueue_frame(conn, frame)
+
+        if drop_pps >= 5:
+            enqueue_audit(
+                conn,
+                {
+                    "timestamp": now,
+                    "eventType": "attack",
+                    "vector": "XDP Kernel Filter",
+                    "rxPps": rx_pps,
+                    "dropPps": drop_pps,
+                    "autobanCount": len(bans),
+                    "bufferedOffline": False,
+                    "message": f"Mitigated {drop_pps} drop/s across {rx_pps} rx/s ({len(bans)} active bans)",
+                },
+            )
+
+
+def make_handler(conn, iface):
+    class HealthHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path != "/health":
+                self.send_response(404)
+                self.end_headers()
+                return
+            with STATE_LOCK:
+                frame = dict(LAST_FRAME)
+                sync_at = LAST_SYNC_AT
+                err = LAST_ERR
+            with DB_LOCK:
+                p_frames = conn.execute("SELECT COUNT(*) FROM hub_sync_frames").fetchone()[0]
+                p_audits = conn.execute("SELECT COUNT(*) FROM hub_sync_audits").fetchone()[0]
+            payload = json.dumps(
+                {
+                    "status": "ok",
+                    "iface": iface,
+                    "xdpAttached": frame.get("xdpAttached", False),
+                    "tcAttached": frame.get("tcAttached", False),
+                    "kernelTuningApplied": frame.get("kernelTuningApplied", False),
+                    "lastSyncAt": sync_at,
+                    "lastError": err,
+                    "pendingFrames": p_frames,
+                    "pendingAudits": p_audits,
+                    "latestResources": frame.get("resources", {}),
+                    "latestStats": frame.get("stats", {}),
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    return HealthHandler
+
+
+def main():
+    cfg = load_config()
+    if not cfg["hub_url"] or not cfg["api_key"]:
+        raise SystemExit(f"AVELIX_HUB_URL and AVELIX_API_KEY required in {DEFAULT_ENV_FILE}")
+    conn = init_db(cfg["db_path"])
+    iface = detect_iface()
+    enqueue_audit(
+        conn,
+        {
+            "timestamp": int(time.time()),
+            "eventType": "optimization",
+            "vector": f"{cfg['shield_type']} Profile",
+            "rxPps": 0,
+            "dropPps": 0,
+            "autobanCount": 0,
+            "bufferedOffline": False,
+            "message": f"AvelixShield local agent installed on {iface} ({cfg['shield_type']} port {cfg['target_port']}) with SQLite WAL buffer.",
+        },
+    )
+    threading.Thread(target=collector_loop, args=(conn, iface), daemon=True).start()
+    threading.Thread(target=sync_loop, args=(conn,), daemon=True).start()
+
+    class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = ThreadedHTTPServer((DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT), make_handler(conn, iface))
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
