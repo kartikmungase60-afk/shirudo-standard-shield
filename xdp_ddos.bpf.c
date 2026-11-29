@@ -64,6 +64,13 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 131072);
+    __type(key, struct udp_flow_key);
+    __type(value, struct udp_flow_val);
+} tcp_flows_v4 SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 262144);
     __type(key, __be32);
     __type(value, struct ip_rate_val);
@@ -109,6 +116,11 @@ static __always_inline int is_bogon_or_martian(__be32 ip_be)
     if ((ip & 0xFFFF0000U) == 0xA9FE0000U && ip != 0xA9FEA9FEU)
         return 1;
     return 0;
+}
+
+static __always_inline int is_transfer_port(__u16 port)
+{
+    return port == 22 || port == 2022 || port == 80 || port == 443 || port == 8080;
 }
 
 static __always_inline int consume_bucket(__u32 cls, __u32 pps, __u32 burst,
@@ -211,34 +223,59 @@ int tc_egress_track(struct __sk_buff *skb)
     struct iphdr *iph = cur;
     if ((void *)(iph + 1) > data_end || iph->ihl < 5)
         return TC_ACT_OK;
-    if (iph->protocol != IPPROTO_UDP || (iph->frag_off & bpf_htons(0x1FFF)) != 0)
+    if ((iph->frag_off & bpf_htons(0x1FFF)) != 0)
         return TC_ACT_OK;
 
     void *l4 = (void *)iph + ((__u32)iph->ihl * 4);
-    struct l4_ports_min *ports = l4;
-    if ((void *)(ports + 1) > data_end)
-        return TC_ACT_OK;
-    if (ports->source == 0 || ports->dest == 0)
-        return TC_ACT_OK;
-
     __u32 zero = 0;
     struct shield_cfg *cfg = bpf_map_lookup_elem(&cfg_map, &zero);
     __u64 ttl = (cfg && cfg->flow_ttl_ns) ? cfg->flow_ttl_ns : (180ULL * ONE_SEC_NS);
     __u64 now = bpf_ktime_get_ns();
 
-    struct udp_flow_key fkey = {
-        .remote_ip = iph->daddr,
-        .local_ip = iph->saddr,
-        .remote_port = ports->dest,
-        .local_port = ports->source,
-    };
+    if (iph->protocol == IPPROTO_UDP) {
+        struct l4_ports_min *ports = l4;
+        if ((void *)(ports + 1) > data_end)
+            return TC_ACT_OK;
+        if (ports->source == 0 || ports->dest == 0)
+            return TC_ACT_OK;
 
-    struct udp_flow_val *fval = bpf_map_lookup_elem(&udp_flows_v4, &fkey);
-    if (fval) {
-        fval->expires_ns = now + ttl;
-    } else {
-        struct udp_flow_val fresh = { .expires_ns = now + ttl };
-        bpf_map_update_elem(&udp_flows_v4, &fkey, &fresh, BPF_ANY);
+        struct udp_flow_key fkey = {
+            .remote_ip = iph->daddr,
+            .local_ip = iph->saddr,
+            .remote_port = ports->dest,
+            .local_port = ports->source,
+        };
+
+        struct udp_flow_val *fval = bpf_map_lookup_elem(&udp_flows_v4, &fkey);
+        if (fval) {
+            fval->expires_ns = now + ttl;
+        } else {
+            struct udp_flow_val fresh = { .expires_ns = now + ttl };
+            bpf_map_update_elem(&udp_flows_v4, &fkey, &fresh, BPF_ANY);
+        }
+    } else if (iph->protocol == IPPROTO_TCP) {
+        struct tcphdr *tcph = l4;
+        if ((void *)(tcph + 1) > data_end)
+            return TC_ACT_OK;
+        if (tcph->source == 0 || tcph->dest == 0)
+            return TC_ACT_OK;
+
+        __u16 sport = bpf_ntohs(tcph->source);
+        struct udp_flow_key fkey = {
+            .remote_ip = iph->daddr,
+            .local_ip = iph->saddr,
+            .remote_port = tcph->dest,
+            .local_port = tcph->source,
+        };
+
+        struct udp_flow_val *fval = bpf_map_lookup_elem(&tcp_flows_v4, &fkey);
+        if (fval) {
+            fval->expires_ns = now + ttl;
+        } else if ((tcph->syn && !tcph->ack) ||
+                   (tcph->ack && sport >= EPHEMERAL_PORT_MIN)) {
+            struct udp_flow_val fresh = { .expires_ns = now + ttl };
+            bpf_map_update_elem(&tcp_flows_v4, &fkey, &fresh, BPF_ANY);
+        }
     }
 
     return TC_ACT_OK;
@@ -277,18 +314,18 @@ int xdp_ddos_shield(struct xdp_md *ctx)
     struct shield_cfg *cfg = bpf_map_lookup_elem(&cfg_map, &zero);
 
     __u64 ban_ttl_ns    = (cfg && cfg->ban_ttl_ns)        ? cfg->ban_ttl_ns        : (120ULL * ONE_SEC_NS);
-    __u32 ban_syn_pps   = (cfg && cfg->ban_syn_pps)       ? cfg->ban_syn_pps       : 80U;
-    __u32 ban_udp_pps   = (cfg && cfg->ban_udp_pps)       ? cfg->ban_udp_pps       : 250U;
-    __u32 ban_icmp_pps  = (cfg && cfg->ban_icmp_pps)      ? cfg->ban_icmp_pps      : 40U;
-    __u32 ban_total_pps = (cfg && cfg->ban_total_pps)     ? cfg->ban_total_pps     : 1500U;
-    __u32 ban_malf_pps  = (cfg && cfg->ban_malformed_pps) ? cfg->ban_malformed_pps : 10U;
-    __u32 g_syn_pps     = (cfg && cfg->global_syn_pps)    ? cfg->global_syn_pps    : 2000U;
-    __u32 g_syn_burst   = (cfg && cfg->global_syn_burst)  ? cfg->global_syn_burst  : 1000U;
-    __u32 g_udp_pps     = (cfg && cfg->global_udp_pps)    ? cfg->global_udp_pps    : 1000U;
-    __u32 g_udp_burst   = (cfg && cfg->global_udp_burst)  ? cfg->global_udp_burst  : 500U;
-    __u32 g_udp_kbps    = (cfg && cfg->global_udp_kbps)   ? cfg->global_udp_kbps   : 4096U;
-    __u32 g_icmp_pps    = (cfg && cfg->global_icmp_pps)   ? cfg->global_icmp_pps   : 200U;
-    __u32 g_icmp_burst  = (cfg && cfg->global_icmp_burst) ? cfg->global_icmp_burst : 100U;
+    __u32 ban_syn_pps   = (cfg && cfg->ban_syn_pps)       ? cfg->ban_syn_pps       : 300U;
+    __u32 ban_udp_pps   = (cfg && cfg->ban_udp_pps)       ? cfg->ban_udp_pps       : 2000U;
+    __u32 ban_icmp_pps  = (cfg && cfg->ban_icmp_pps)      ? cfg->ban_icmp_pps      : 60U;
+    __u32 ban_total_pps = (cfg && cfg->ban_total_pps)     ? cfg->ban_total_pps     : 100000U;
+    __u32 ban_malf_pps  = (cfg && cfg->ban_malformed_pps) ? cfg->ban_malformed_pps : 15U;
+    __u32 g_syn_pps     = (cfg && cfg->global_syn_pps)    ? cfg->global_syn_pps    : 10000U;
+    __u32 g_syn_burst   = (cfg && cfg->global_syn_burst)  ? cfg->global_syn_burst  : 5000U;
+    __u32 g_udp_pps     = (cfg && cfg->global_udp_pps)    ? cfg->global_udp_pps    : 10000U;
+    __u32 g_udp_burst   = (cfg && cfg->global_udp_burst)  ? cfg->global_udp_burst  : 5000U;
+    __u32 g_udp_kbps    = (cfg && cfg->global_udp_kbps)   ? cfg->global_udp_kbps   : 65536U;
+    __u32 g_icmp_pps    = (cfg && cfg->global_icmp_pps)   ? cfg->global_icmp_pps   : 300U;
+    __u32 g_icmp_burst  = (cfg && cfg->global_icmp_burst) ? cfg->global_icmp_burst : 150U;
     __u8  enforce_tcps  = cfg ? cfg->enforce_tcpshield_mc : 0;
     __u8  enforce_ports = cfg ? cfg->enable_closed_port_drop : 0;
 
@@ -324,22 +361,12 @@ int xdp_ddos_shield(struct xdp_md *ctx)
         return XDP_PASS;
     }
 
-    struct blacklist_val *bval = bpf_map_lookup_elem(&blacklist_v4, &src_ip);
-    if (bval) {
-        if (bval->expires_ns == 0 || now < bval->expires_ns) {
-            __sync_fetch_and_add(&bval->drops, 1);
-            count_stat(STAT_BLACKLIST_DROP, pkt_len);
-            return XDP_DROP;
-        }
-        bpf_map_delete_elem(&blacklist_v4, &src_ip);
-    }
-
     __u8 proto = iph->protocol;
     __u8 is_any_frag = (iph->frag_off & bpf_htons(0x3FFF)) != 0;
     __u8 is_first_frag = (iph->frag_off & bpf_htons(0x1FFF)) == 0;
-    __u16 dport = 0;
+    __u16 sport = 0, dport = 0;
     __be16 sport_be = 0, dport_be = 0;
-    __u8 is_syn = 0, is_malformed = 0;
+    __u8 is_syn = 0, is_malformed = 0, is_outbound_tcp = 0;
 
     if (proto == IPPROTO_UDP) {
         if (is_any_frag) {
@@ -357,6 +384,7 @@ int xdp_ddos_shield(struct xdp_md *ctx)
                 } else {
                     sport_be = udph->source;
                     dport_be = udph->dest;
+                    sport = bpf_ntohs(sport_be);
                     dport = bpf_ntohs(dport_be);
                 }
             }
@@ -377,14 +405,49 @@ int xdp_ddos_shield(struct xdp_md *ctx)
                 (fin && !ack && !rst)) {
                 is_malformed = 1;
             } else {
-                dport = bpf_ntohs(tcph->dest);
+                sport_be = tcph->source;
+                dport_be = tcph->dest;
+                sport = bpf_ntohs(sport_be);
+                dport = bpf_ntohs(dport_be);
                 is_syn = (syn && !ack) ? 1 : 0;
+
+                if (!is_syn) {
+                    struct udp_flow_key tfkey = {
+                        .remote_ip   = src_ip,
+                        .local_ip    = iph->daddr,
+                        .remote_port = sport_be,
+                        .local_port  = dport_be,
+                    };
+                    struct udp_flow_val *tfval = bpf_map_lookup_elem(&tcp_flows_v4, &tfkey);
+                    if (tfval && now < tfval->expires_ns) {
+                        is_outbound_tcp = 1;
+                    }
+                }
             }
         }
     } else if (proto == IPPROTO_ICMP && is_first_frag) {
         struct icmphdr_min *icmph = l4;
         if ((void *)(icmph + 1) > data_end)
             is_malformed = 1;
+    }
+
+    struct blacklist_val *bval = bpf_map_lookup_elem(&blacklist_v4, &src_ip);
+    if (bval) {
+        if (bval->expires_ns == 0 || now < bval->expires_ns) {
+            int bypass_udp_ban = (bval->reason == BAN_UDP_FLOOD &&
+                                  proto == IPPROTO_TCP &&
+                                  !is_malformed &&
+                                  (is_transfer_port(dport) ||
+                                   is_transfer_port(sport) ||
+                                   is_outbound_tcp));
+            if (!bypass_udp_ban) {
+                __sync_fetch_and_add(&bval->drops, 1);
+                count_stat(STAT_BLACKLIST_DROP, pkt_len);
+                return XDP_DROP;
+            }
+        } else {
+            bpf_map_delete_elem(&blacklist_v4, &src_ip);
+        }
     }
 
     struct ip_rate_val *r = bpf_map_lookup_elem(&rate_v4, &src_ip);
@@ -465,7 +528,10 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             count_stat(STAT_ICMP_LIMIT_DROP, pkt_len);
             return XDP_DROP;
         }
-        if (cur_total > ban_total_pps) {
+        int is_tcp_transfer_exempt = (proto == IPPROTO_TCP &&
+                                      ((!is_syn && (is_transfer_port(dport) || is_transfer_port(sport))) ||
+                                       is_outbound_tcp));
+        if (!is_tcp_transfer_exempt && cur_total > ban_total_pps) {
             dynamic_ban(src_ip, BAN_TOTAL_PPS, ban_ttl_ns, now, pkt_len);
             count_stat(STAT_GLOBAL_CAP_DROP, pkt_len);
             return XDP_DROP;
@@ -507,7 +573,7 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             }
         }
 
-        if (enforce_ports && dport < EPHEMERAL_PORT_MIN) {
+        if (enforce_ports && dport < EPHEMERAL_PORT_MIN && !is_outbound_tcp) {
             struct port_key pkey = { .port = dport, .protocol = IPPROTO_TCP };
             if (!bpf_map_lookup_elem(&allowed_ports, &pkey)) {
                 count_stat(STAT_CLOSED_PORT_DROP, pkt_len);

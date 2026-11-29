@@ -151,6 +151,9 @@ def collect_target_ports(env: dict[str, str]) -> set[tuple[int, int]]:
     ports: set[tuple[int, int]] = set()
     for p in detect_ssh_ports():
         ports.add((p, 6))
+    # Always allow Wings SFTP (2022/tcp) and Wings HTTP/Panel (8080/tcp) alongside target/web ports
+    ports.add((2022, 6))
+    ports.add((8080, 6))
     if 1 <= target_port <= 65535:
         ports.add((target_port, 6))
         ports.add((target_port, 17))
@@ -254,22 +257,22 @@ def main():
             "<QQIIIIIIIIIIIIIIBB6B",
             120_000_000_000,  # ban_ttl_ns
             180_000_000_000,  # flow_ttl_ns
-            120,              # ban_syn_pps
-            300,              # ban_udp_pps
+            300,              # ban_syn_pps
+            2000,             # ban_udp_pps
             60,               # ban_icmp_pps
-            3000,             # ban_total_pps
+            100000,           # ban_total_pps
             15,               # ban_malformed_pps
             500,              # soft_udp_pps
             2048,             # soft_udp_kbps
-            3000,             # global_syn_pps
-            1500,             # global_syn_burst
-            2000,             # global_udp_pps
-            1000,             # global_udp_burst
-            8192,             # global_udp_kbps
+            10000,            # global_syn_pps
+            5000,             # global_syn_burst
+            10000,            # global_udp_pps
+            5000,             # global_udp_burst
+            65536,            # global_udp_kbps
             300,              # global_icmp_pps
             150,              # global_icmp_burst
             enforce_mc,       # enforce_tcpshield_mc
-            1,                # enable_closed_port_drop (safe after SSH/target/open ports seeded)
+            0,                # enable_closed_port_drop (disabled by default: never block/drop ports; keep flood rate-limiting & blacklisting active)
             0, 0, 0, 0, 0, 0,
         )
         run_bpftool(

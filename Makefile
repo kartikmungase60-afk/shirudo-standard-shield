@@ -19,6 +19,8 @@ verify: xdp_ddos.bpf.o
 	@echo "eBPF verifier check PASSED."
 
 attach: xdp_ddos.bpf.o
+	ip link set dev $(IFACE) xdp off 2>/dev/null || true
+	rm -rf $(PIN_DIR)
 	mkdir -p $(PIN_DIR)
 	$(BPFTOOL) prog loadall xdp_ddos.bpf.o $(PIN_DIR) pinmaps $(PIN_DIR)
 	@if [ -f seed-bpf-maps.py ]; then python3 seed-bpf-maps.py; fi
