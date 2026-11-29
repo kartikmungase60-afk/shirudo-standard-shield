@@ -32,7 +32,7 @@ if [ "$need_install" -eq 1 ]; then
     $SUDO apt-get update -qq
     $SUDO apt-get install -y -qq \
       curl jq git python3 python3-pip \
-      clang llvm libbpf-dev build-essential make pkg-config \
+      clang llvm libbpf-dev linux-libc-dev build-essential make pkg-config \
       iproute2 ethtool sqlite3 iptables ca-certificates
     KREL="$(uname -r)"
     $SUDO apt-get install -y -qq "linux-tools-${KREL}" "linux-headers-${KREL}" 2>/dev/null || \
