@@ -25,6 +25,7 @@ enum tb_class {
     TB_CLASS_SYN = 0,
     TB_CLASS_UDP = 1,
     TB_CLASS_ICMP = 2,
+    TB_CLASS_ACK = 3,
     TB_CLASS_MAX = 4,
 };
 
@@ -117,7 +118,9 @@ struct shield_cfg {
     __u32 global_icmp_burst;
     __u8  enforce_tcpshield_mc;    /* 1 = restrict 25565:25568 to ALLOW_TCPSHIELD_PROXY */
     __u8  enable_closed_port_drop; /* 1 = enforce allowed_ports allowlist */
-    __u8  pad[6];
+    __u16 global_ack_pps;          /* global cap for unsolicited TCP ACK/PSH-ACK floods */
+    __u16 global_ack_burst;
+    __u16 tcp_small_ban_pps;       /* per-IP cap for small-pkt floods on established TCP flows */
 };
 
 #endif /* XDP_DDOS_H */

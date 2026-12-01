@@ -49,10 +49,42 @@ def load_env():
                     continue
                 k, v = s.split("=", 1)
                 env[k.strip()] = v.strip().strip('"').strip("'")
-    for k in ["AVELIX_HUB_URL", "AVELIX_SHIELD_TYPE", "AVELIX_TARGET_PORT"]:
+    for k in [
+        "AVELIX_HUB_URL",
+        "AVELIX_SHIELD_TYPE",
+        "AVELIX_TARGET_PORT",
+        "AVELIX_BAN_TTL_SEC",
+        "AVELIX_BAN_SYN_PPS",
+        "AVELIX_BAN_UDP_PPS",
+        "AVELIX_BAN_ICMP_PPS",
+        "AVELIX_BAN_TOTAL_PPS",
+        "AVELIX_SOFT_UDP_PPS",
+        "AVELIX_SOFT_UDP_KBPS",
+        "AVELIX_GLOBAL_SYN_PPS",
+        "AVELIX_GLOBAL_SYN_BURST",
+        "AVELIX_GLOBAL_ACK_PPS",
+        "AVELIX_GLOBAL_ACK_BURST",
+        "AVELIX_GLOBAL_UDP_PPS",
+        "AVELIX_GLOBAL_UDP_BURST",
+        "AVELIX_GLOBAL_UDP_KBPS",
+        "AVELIX_GLOBAL_ICMP_PPS",
+        "AVELIX_GLOBAL_ICMP_BURST",
+        "AVELIX_TCP_SMALL_BAN_PPS",
+    ]:
         if os.environ.get(k):
             env[k] = os.environ[k].strip()
     return env
+
+
+def env_int(env: dict, key: str, default: int, min_val: int = 1) -> int:
+    raw = env.get(key)
+    if raw is None or raw == "":
+        return default
+    try:
+        val = int(raw)
+        return val if val >= min_val else default
+    except ValueError:
+        return default
 
 
 def hex_bytes(raw: bytes) -> list[str]:
@@ -282,28 +314,31 @@ def main():
     if os.path.exists(cfg_map):
         enforce_mc = 1 if shield_type == "Plugin" else 0
         is_tunnel = shield_type == "Tunneling"
+        ban_ttl_sec = env_int(env, "AVELIX_BAN_TTL_SEC", 300, 10)
         # Match struct shield_cfg (80 bytes) in xdp_ddos.h
         cfg_bytes = struct.pack(
-            "<QQIIIIIIIIIIIIIIBB6B",
-            300_000_000_000,               # ban_ttl_ns (5m ban)
-            180_000_000_000,               # flow_ttl_ns
-            50,                            # ban_syn_pps (SYN & unestablished TCP flood per-IP ban)
-            200 if is_tunnel else 50,      # ban_udp_pps
-            15,                            # ban_icmp_pps
-            5000 if is_tunnel else 3000,   # ban_total_pps
-            5,                             # ban_malformed_pps
-            5,                             # soft_udp_pps (instant ban threshold on closed UDP ports)
-            2048 if is_tunnel else 512,    # soft_udp_kbps (per-IP UDP byte flood ban threshold)
-            1500,                          # global_syn_pps
-            300,                           # global_syn_burst
-            3000 if is_tunnel else 400,    # global_udp_pps
-            800 if is_tunnel else 100,     # global_udp_burst
-            12288 if is_tunnel else 2048,  # global_udp_kbps
-            50,                            # global_icmp_pps
-            20,                            # global_icmp_burst
-            enforce_mc,                    # enforce_tcpshield_mc
-            0,                             # enable_closed_port_drop (UDP closed-port drops enforced directly)
-            0, 0, 0, 0, 0, 0,
+            "<QQIIIIIIIIIIIIIIBBHHH",
+            ban_ttl_sec * 1_000_000_000,                                   # ban_ttl_ns
+            180_000_000_000,                                               # flow_ttl_ns
+            env_int(env, "AVELIX_BAN_SYN_PPS", 25),                        # ban_syn_pps
+            env_int(env, "AVELIX_BAN_UDP_PPS", 150 if is_tunnel else 40),  # ban_udp_pps
+            env_int(env, "AVELIX_BAN_ICMP_PPS", 10),                       # ban_icmp_pps
+            env_int(env, "AVELIX_BAN_TOTAL_PPS", 5000 if is_tunnel else 3000),  # ban_total_pps
+            5,                                                             # ban_malformed_pps
+            env_int(env, "AVELIX_SOFT_UDP_PPS", 5),                        # soft_udp_pps
+            env_int(env, "AVELIX_SOFT_UDP_KBPS", 2048 if is_tunnel else 512),   # soft_udp_kbps
+            env_int(env, "AVELIX_GLOBAL_SYN_PPS", 800),                    # global_syn_pps
+            env_int(env, "AVELIX_GLOBAL_SYN_BURST", 150),                  # global_syn_burst
+            env_int(env, "AVELIX_GLOBAL_UDP_PPS", 2500 if is_tunnel else 300),   # global_udp_pps
+            env_int(env, "AVELIX_GLOBAL_UDP_BURST", 500 if is_tunnel else 60),   # global_udp_burst
+            env_int(env, "AVELIX_GLOBAL_UDP_KBPS", 8192 if is_tunnel else 1024), # global_udp_kbps
+            env_int(env, "AVELIX_GLOBAL_ICMP_PPS", 40),                    # global_icmp_pps
+            env_int(env, "AVELIX_GLOBAL_ICMP_BURST", 15),                  # global_icmp_burst
+            enforce_mc,                                                    # enforce_tcpshield_mc
+            0,                                                             # enable_closed_port_drop (UDP closed-port drops enforced directly)
+            env_int(env, "AVELIX_GLOBAL_ACK_PPS", 250),                    # global_ack_pps
+            env_int(env, "AVELIX_GLOBAL_ACK_BURST", 50),                   # global_ack_burst
+            env_int(env, "AVELIX_TCP_SMALL_BAN_PPS", 4000 if is_tunnel else 1200),  # tcp_small_ban_pps
         )
         run_bpftool(
             bpftool,

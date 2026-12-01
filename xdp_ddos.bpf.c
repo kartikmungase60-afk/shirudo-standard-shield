@@ -118,6 +118,31 @@ static __always_inline int is_bogon_or_martian(__be32 ip_be)
     return 0;
 }
 
+_Static_assert(sizeof(struct shield_cfg) == 80, "shield_cfg must be 80 bytes");
+
+static __always_inline int is_udp_amp_port(__u16 port)
+{
+    switch (port) {
+    case 17:    /* QOTD */
+    case 19:    /* Chargen */
+    case 53:    /* DNS */
+    case 111:   /* Portmapper/RPC */
+    case 123:   /* NTP */
+    case 137:   /* NetBIOS */
+    case 161:   /* SNMP */
+    case 389:   /* CLDAP */
+    case 1900:  /* SSDP */
+    case 3478:  /* STUN */
+    case 3702:  /* WSD */
+    case 5353:  /* mDNS */
+    case 5683:  /* CoAP */
+    case 11211: /* Memcached */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static __always_inline int consume_bucket(__u32 cls, __u32 pps, __u32 burst,
                                           __u32 kbps, __u64 pkt_len, __u64 now)
 {
@@ -308,22 +333,25 @@ int xdp_ddos_shield(struct xdp_md *ctx)
     struct shield_cfg *cfg = bpf_map_lookup_elem(&cfg_map, &zero);
 
     __u64 ban_ttl_ns    = (cfg && cfg->ban_ttl_ns)        ? cfg->ban_ttl_ns        : (300ULL * ONE_SEC_NS);
-    __u32 ban_syn_pps   = (cfg && cfg->ban_syn_pps)       ? cfg->ban_syn_pps       : 50U;
-    __u32 ban_udp_pps   = (cfg && cfg->ban_udp_pps)       ? cfg->ban_udp_pps       : 50U;
-    __u32 ban_icmp_pps  = (cfg && cfg->ban_icmp_pps)      ? cfg->ban_icmp_pps      : 15U;
+    __u32 ban_syn_pps   = (cfg && cfg->ban_syn_pps)       ? cfg->ban_syn_pps       : 25U;
+    __u32 ban_udp_pps   = (cfg && cfg->ban_udp_pps)       ? cfg->ban_udp_pps       : 40U;
+    __u32 ban_icmp_pps  = (cfg && cfg->ban_icmp_pps)      ? cfg->ban_icmp_pps      : 10U;
     __u32 ban_total_pps = (cfg && cfg->ban_total_pps)     ? cfg->ban_total_pps     : 3000U;
     __u32 ban_malf_pps  = (cfg && cfg->ban_malformed_pps) ? cfg->ban_malformed_pps : 5U;
     __u32 soft_udp_pps  = (cfg && cfg->soft_udp_pps)      ? cfg->soft_udp_pps      : 5U;
     __u64 ban_udp_bytes = (cfg && cfg->soft_udp_kbps)     ? ((__u64)cfg->soft_udp_kbps * 1024ULL) : (512ULL * 1024ULL);
-    __u32 g_syn_pps     = (cfg && cfg->global_syn_pps)    ? cfg->global_syn_pps    : 1500U;
-    __u32 g_syn_burst   = (cfg && cfg->global_syn_burst)  ? cfg->global_syn_burst  : 300U;
-    __u32 g_udp_pps     = (cfg && cfg->global_udp_pps)    ? cfg->global_udp_pps    : 400U;
-    __u32 g_udp_burst   = (cfg && cfg->global_udp_burst)  ? cfg->global_udp_burst  : 100U;
-    __u32 g_udp_kbps    = (cfg && cfg->global_udp_kbps)   ? cfg->global_udp_kbps   : 2048U;
-    __u32 g_icmp_pps    = (cfg && cfg->global_icmp_pps)   ? cfg->global_icmp_pps   : 50U;
-    __u32 g_icmp_burst  = (cfg && cfg->global_icmp_burst) ? cfg->global_icmp_burst : 20U;
+    __u32 g_syn_pps     = (cfg && cfg->global_syn_pps)    ? cfg->global_syn_pps    : 800U;
+    __u32 g_syn_burst   = (cfg && cfg->global_syn_burst)  ? cfg->global_syn_burst  : 150U;
+    __u32 g_udp_pps     = (cfg && cfg->global_udp_pps)    ? cfg->global_udp_pps    : 300U;
+    __u32 g_udp_burst   = (cfg && cfg->global_udp_burst)  ? cfg->global_udp_burst  : 60U;
+    __u32 g_udp_kbps    = (cfg && cfg->global_udp_kbps)   ? cfg->global_udp_kbps   : 1024U;
+    __u32 g_icmp_pps    = (cfg && cfg->global_icmp_pps)   ? cfg->global_icmp_pps   : 40U;
+    __u32 g_icmp_burst  = (cfg && cfg->global_icmp_burst) ? cfg->global_icmp_burst : 15U;
     __u8  enforce_tcps  = cfg ? cfg->enforce_tcpshield_mc : 0;
     __u8  enforce_ports = cfg ? cfg->enable_closed_port_drop : 0;
+    __u32 g_ack_pps     = (cfg && cfg->global_ack_pps)    ? cfg->global_ack_pps    : 250U;
+    __u32 g_ack_burst   = (cfg && cfg->global_ack_burst)  ? cfg->global_ack_burst  : 50U;
+    __u32 tcp_small_ban = (cfg && cfg->tcp_small_ban_pps) ? cfg->tcp_small_ban_pps : 1200U;
 
     if (h_proto == bpf_htons(ETH_P_IPV6)) {
         struct ipv6hdr *ip6h = cur;
@@ -340,10 +368,21 @@ int xdp_ddos_shield(struct xdp_md *ctx)
                 count_stat(STAT_MALFORMED_DROP, pkt_len);
                 return XDP_DROP;
             }
+            __u32 ulen6 = bpf_ntohs(udph->len);
+            __u32 l4_avail6 = (__u32)((long)data_end - (long)l4_6);
+            if (ulen6 < sizeof(struct udphdr) || ulen6 > l4_avail6) {
+                count_stat(STAT_MALFORMED_DROP, pkt_len);
+                return XDP_DROP;
+            }
+            __u16 sport6 = bpf_ntohs(udph->source);
             __u16 dport6 = bpf_ntohs(udph->dest);
             struct port_key udp_pkey6 = { .port = dport6, .protocol = IPPROTO_UDP };
             if (!bpf_map_lookup_elem(&allowed_ports, &udp_pkey6)) {
                 count_stat(STAT_CLOSED_PORT_DROP, pkt_len);
+                return XDP_DROP;
+            }
+            if (ulen6 <= 9 || is_udp_amp_port(sport6)) {
+                count_stat(STAT_UDP_LIMIT_DROP, pkt_len);
                 return XDP_DROP;
             }
             if (!consume_bucket(TB_CLASS_UDP, g_udp_pps, g_udp_burst, g_udp_kbps, pkt_len, now)) {
@@ -356,8 +395,17 @@ int xdp_ddos_shield(struct xdp_md *ctx)
                 count_stat(STAT_MALFORMED_DROP, pkt_len);
                 return XDP_DROP;
             }
+            __u16 dport6 = bpf_ntohs(tcph->dest);
             if (tcph->syn && !tcph->ack) {
                 if (!consume_bucket(TB_CLASS_SYN, g_syn_pps, g_syn_burst, 0, pkt_len, now)) {
+                    count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
+                    return XDP_DROP;
+                }
+            } else if (tcph->syn && tcph->ack && dport6 < EPHEMERAL_PORT_MIN) {
+                count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
+                return XDP_DROP;
+            } else if ((tcph->syn && tcph->ack) || tcph->rst || tcph->fin) {
+                if (!consume_bucket(TB_CLASS_ACK, g_ack_pps, g_ack_burst, 0, pkt_len, now)) {
                     count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
                     return XDP_DROP;
                 }
@@ -369,7 +417,7 @@ int xdp_ddos_shield(struct xdp_md *ctx)
                 return XDP_DROP;
             }
             if (!(icmp6->type >= 133 && icmp6->type <= 136)) {
-                if (!consume_bucket(TB_CLASS_ICMP, g_icmp_pps, g_icmp_burst, 0, pkt_len, now)) {
+                if (pkt_len > 128 || !consume_bucket(TB_CLASS_ICMP, g_icmp_pps, g_icmp_burst, 0, pkt_len, now)) {
                     count_stat(STAT_ICMP_LIMIT_DROP, pkt_len);
                     return XDP_DROP;
                 }
@@ -421,7 +469,7 @@ int xdp_ddos_shield(struct xdp_md *ctx)
     __u8 is_first_frag = (iph->frag_off & bpf_htons(0x1FFF)) == 0;
     __u16 sport = 0, dport = 0;
     __be16 sport_be = 0, dport_be = 0;
-    __u8 is_syn = 0, is_malformed = 0, is_outbound_tcp = 0, is_unsolicited_tcp = 0, is_tcp_rst_or_fin = 0;
+    __u8 is_syn = 0, is_malformed = 0, is_outbound_tcp = 0, is_unsolicited_tcp = 0, is_tcp_hard_drop = 0, is_udp_bad_pkt = 0;
 
     if (proto == IPPROTO_UDP) {
         if (is_any_frag) {
@@ -441,6 +489,8 @@ int xdp_ddos_shield(struct xdp_md *ctx)
                     dport_be = udph->dest;
                     sport = bpf_ntohs(sport_be);
                     dport = bpf_ntohs(dport_be);
+                    if (ulen <= 9 || is_udp_amp_port(sport))
+                        is_udp_bad_pkt = 1;
                 }
             }
         }
@@ -479,8 +529,8 @@ int xdp_ddos_shield(struct xdp_md *ctx)
                         is_outbound_tcp = 1;
                     } else {
                         is_unsolicited_tcp = 1;
-                        if (rst || fin) {
-                            is_tcp_rst_or_fin = 1;
+                        if ((syn && ack) || rst || fin) {
+                            is_tcp_hard_drop = 1;
                         }
                     }
                 }
@@ -488,7 +538,7 @@ int xdp_ddos_shield(struct xdp_md *ctx)
         }
     } else if (proto == IPPROTO_ICMP && is_first_frag) {
         struct icmphdr_min *icmph = l4;
-        if ((void *)(icmph + 1) > data_end || pkt_len > 256)
+        if ((void *)(icmph + 1) > data_end || pkt_len > 128)
             is_malformed = 1;
     }
 
@@ -591,6 +641,15 @@ int xdp_ddos_shield(struct xdp_md *ctx)
     }
 
     if (proto == IPPROTO_UDP && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY)) {
+        /* Drop reflection/amplification source ports (DNS/NTP/CLDAP/CoAP/STUN/WSD)
+         * and tiny/empty payloads (UDP-ZERO/UDP-TINY, ulen <= 9) immediately from pkt #1. */
+        if (is_udp_bad_pkt) {
+            if (cur_udp >= 3 || cur_udp_bytes >= ban_udp_bytes)
+                dynamic_ban(src_ip, BAN_UDP_FLOOD, ban_ttl_ns, now, pkt_len);
+            count_stat(STAT_UDP_LIMIT_DROP, pkt_len);
+            return XDP_DROP;
+        }
+
         struct port_key udp_pkey = { .port = dport, .protocol = IPPROTO_UDP };
         __u8 *udp_port_allowed = bpf_map_lookup_elem(&allowed_ports, &udp_pkey);
 
@@ -614,7 +673,7 @@ int xdp_ddos_shield(struct xdp_md *ctx)
     }
 
     if (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY) {
-        if (cur_syn > ban_syn_pps) {
+        if ((is_tcp_hard_drop && cur_syn >= 5) || cur_syn > ban_syn_pps) {
             dynamic_ban(src_ip, BAN_SYN_FLOOD, ban_ttl_ns, now, pkt_len);
             count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
             return XDP_DROP;
@@ -624,8 +683,13 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             count_stat(STAT_ICMP_LIMIT_DROP, pkt_len);
             return XDP_DROP;
         }
-        int is_tcp_transfer_exempt = (proto == IPPROTO_TCP && is_outbound_tcp);
-        if (!is_tcp_transfer_exempt && cur_total > ban_total_pps) {
+        if (proto == IPPROTO_TCP && is_outbound_tcp && pkt_len < 1000 && cur_total > tcp_small_ban) {
+            dynamic_ban(src_ip, BAN_TOTAL_PPS, ban_ttl_ns, now, pkt_len);
+            count_stat(STAT_GLOBAL_CAP_DROP, pkt_len);
+            return XDP_DROP;
+        }
+        int is_bulk_tcp_transfer = (proto == IPPROTO_TCP && is_outbound_tcp && pkt_len >= 1000);
+        if (!is_bulk_tcp_transfer && cur_total > ban_total_pps) {
             dynamic_ban(src_ip, BAN_TOTAL_PPS, ban_ttl_ns, now, pkt_len);
             count_stat(STAT_GLOBAL_CAP_DROP, pkt_len);
             return XDP_DROP;
@@ -653,13 +717,18 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             }
         }
 
-        if (is_tcp_rst_or_fin && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY)) {
+        if (is_tcp_hard_drop && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY)) {
             count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
             return XDP_DROP;
         }
 
-        if ((is_syn || is_unsolicited_tcp) && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY)) {
+        if (is_syn && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY)) {
             if (!consume_bucket(TB_CLASS_SYN, g_syn_pps, g_syn_burst, 0, pkt_len, now)) {
+                count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
+                return XDP_DROP;
+            }
+        } else if (is_unsolicited_tcp && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY)) {
+            if (!consume_bucket(TB_CLASS_ACK, g_ack_pps, g_ack_burst, 0, pkt_len, now)) {
                 count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
                 return XDP_DROP;
             }
