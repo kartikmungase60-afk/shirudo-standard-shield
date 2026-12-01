@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """AvelixShield local DDoS telemetry collector & offline-buffered SQLite WAL sync agent."""
 
+import glob
+import hashlib
 import http.client
 import http.server
 import json
 import os
+import shutil
+import socket
 import socketserver
 import sqlite3
 import subprocess
@@ -16,11 +20,44 @@ DEFAULT_ENV_FILE = "/etc/avelix-shield/.env"
 DEFAULT_DB_PATH = "/var/lib/avelix/buffer.db"
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 19090
+SHIELD_BUNDLE_SEMVER = "2.2.0"
+SHIELD_BUNDLE_FILES = (
+    "Makefile",
+    "avelix-shield-agent.py",
+    "install-deps.sh",
+    "install.sh",
+    "seed-bpf-maps.py",
+    "xdp_ddos.bpf.c",
+    "xdp_ddos.h",
+)
+
+
+def compute_bundle_version():
+    h = hashlib.sha256()
+    for fname in sorted(SHIELD_BUNDLE_FILES):
+        candidates = [os.path.join("/opt/avelix-shield", fname)]
+        if fname == "avelix-shield-agent.py":
+            candidates.append(os.path.abspath(__file__))
+            candidates.append("/usr/local/bin/avelix-shield-agent")
+        for p in candidates:
+            if os.path.isfile(p):
+                try:
+                    with open(p, "rb") as fh:
+                        h.update((fname + "\0").encode("utf-8"))
+                        h.update(fh.read())
+                    break
+                except OSError:
+                    pass
+    return f"{SHIELD_BUNDLE_SEMVER}-{h.hexdigest()[:8]}"
+
+
+AGENT_VERSION = compute_bundle_version()
 
 STATE_LOCK = threading.Lock()
 LAST_FRAME = {}
 LAST_SYNC_AT = 0
 LAST_ERR = ""
+PENDING_DEGRADED_ALERT = None
 
 
 def load_config():
@@ -36,8 +73,8 @@ def load_config():
                 env_map[k.strip()] = v.strip().strip('"').strip("'")
 
     def get(key, default=""):
-        val = os.environ.get(key, "").strip()
-        return val if val else env_map.get(key, default).strip()
+        val = env_map.get(key, "").strip()
+        return val if val else os.environ.get(key, default).strip()
 
     return {
         "hub_url": get("AVELIX_HUB_URL").rstrip("/"),
@@ -143,9 +180,41 @@ def parse_hex_bytes(arr):
     return b""
 
 
+_BPFTOOL_CACHE = None
+
+
+def find_bpftool():
+    global _BPFTOOL_CACHE
+    if _BPFTOOL_CACHE and os.path.exists(_BPFTOOL_CACHE):
+        return _BPFTOOL_CACHE
+    candidates = [
+        "/usr/local/sbin/bpftool",
+        shutil.which("bpftool"),
+        "/usr/sbin/bpftool",
+        "/sbin/bpftool",
+        *sorted(glob.glob("/usr/lib/linux-tools/*/bpftool")),
+        *sorted(glob.glob("/usr/lib/linux-tools-*/bpftool")),
+    ]
+    for candidate in candidates:
+        if not candidate or not os.path.exists(candidate):
+            continue
+        for flag in ("version", "--version"):
+            try:
+                res = subprocess.run([candidate, flag], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                if res.returncode == 0:
+                    _BPFTOOL_CACHE = candidate
+                    return candidate
+            except Exception:
+                pass
+    return None
+
+
 def dump_bpf_json(path):
+    bpftool = find_bpftool()
+    if not bpftool:
+        return []
     try:
-        out = subprocess.check_output(["bpftool", "-j", "map", "dump", "pinned", path], text=True, timeout=3)
+        out = subprocess.check_output([bpftool, "-j", "map", "dump", "pinned", path], text=True, timeout=3)
         return json.loads(out)
     except Exception:
         return []
@@ -165,16 +234,28 @@ def read_shirudo_xdp_stats():
 
     totals = {}
     for row in rows:
-        kbytes = parse_hex_bytes(row.get("key", []))
-        if len(kbytes) >= 4:
-            idx = int.from_bytes(kbytes[:4], "little")
+        raw_key = row.get("key")
+        if isinstance(raw_key, int):
+            idx = raw_key
+        elif isinstance(raw_key, dict) and isinstance(raw_key.get("key"), int):
+            idx = raw_key["key"]
         else:
-            continue
+            kbytes = parse_hex_bytes(raw_key)
+            if len(kbytes) >= 4:
+                idx = int.from_bytes(kbytes[:4], "little")
+            else:
+                continue
         pkt_sum = 0
         for cpu_entry in row.get("values", []):
-            vbytes = parse_hex_bytes(cpu_entry.get("value", []))
-            if len(vbytes) >= 8:
-                pkt_sum += int.from_bytes(vbytes[:8], "little")
+            raw_val = cpu_entry.get("value")
+            if isinstance(raw_val, int):
+                pkt_sum += raw_val
+            elif isinstance(raw_val, dict):
+                pkt_sum += int(raw_val.get("packets", raw_val.get("count", 0)) or 0)
+            else:
+                vbytes = parse_hex_bytes(raw_val)
+                if len(vbytes) >= 8:
+                    pkt_sum += int.from_bytes(vbytes[:8], "little")
         totals[idx] = pkt_sum
 
     bans = []
@@ -196,20 +277,42 @@ def read_shirudo_xdp_stats():
         5: "BAN_MALFORMED",
     }
     for row in dump_bpf_json(bl_path)[:50]:
-        kbytes = parse_hex_bytes(row.get("key", []))
-        vbytes = parse_hex_bytes(row.get("value", []))
-        if len(kbytes) == 4 and len(vbytes) >= 20:
-            ip_str = ".".join(str(b) for b in kbytes)
-            drops = int.from_bytes(vbytes[8:16], "little")
-            reason_id = int.from_bytes(vbytes[16:20], "little")
-            rmap = reason_map_xdp if mode == "shirudo_xdp" else reason_map_leg
+        rmap = reason_map_xdp if mode == "shirudo_xdp" else reason_map_leg
+        fmt = row.get("formatted")
+        raw_key = fmt.get("key") if isinstance(fmt, dict) else row.get("key")
+        raw_val = fmt.get("value") if isinstance(fmt, dict) else row.get("value")
+
+        ip_str = None
+        if isinstance(raw_key, str) and raw_key.count(".") == 3:
+            ip_str = raw_key
+        elif isinstance(raw_key, int):
+            ip_str = socket.inet_ntoa(raw_key.to_bytes(4, "little"))
+        else:
+            kbytes = parse_hex_bytes(row.get("key", []))
+            if len(kbytes) == 4:
+                ip_str = ".".join(str(b) for b in kbytes)
+
+        if not ip_str:
+            continue
+
+        if isinstance(raw_val, dict):
+            drops = int(raw_val.get("drops", 0) or 0)
+            reason_id = int(raw_val.get("reason", 0) or 0)
             bans.append({"ip": ip_str, "reason": rmap.get(reason_id, "BAN_XDP"), "drops": drops})
+        else:
+            vbytes = parse_hex_bytes(row.get("value", []))
+            if len(vbytes) >= 20:
+                drops = int.from_bytes(vbytes[8:16], "little")
+                reason_id = int.from_bytes(vbytes[16:20], "little")
+                bans.append({"ip": ip_str, "reason": rmap.get(reason_id, "BAN_XDP"), "drops": drops})
 
     return mode, totals, bans
 
 
 def init_db(db_path):
-    os.makedirs(os.path.dirname(db_path), mode=0o700, exist_ok=True)
+    db_dir = os.path.dirname(db_path)
+    if db_dir:
+        os.makedirs(db_dir, mode=0o700, exist_ok=True)
     conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -289,11 +392,14 @@ def post_ingest_keepalive(hub_url, api_key, body):
 
 
 def flush_batch(conn, cfg):
+    global PENDING_DEGRADED_ALERT
     now = int(time.time())
     with DB_LOCK:
         f_rows = conn.execute("SELECT id, ts, payload FROM hub_sync_frames ORDER BY id ASC LIMIT 50").fetchall()
         a_rows = conn.execute("SELECT id, ts, payload FROM hub_sync_audits ORDER BY id ASC LIMIT 100").fetchall()
-    if not f_rows and not a_rows:
+    with STATE_LOCK:
+        pending_alert = PENDING_DEGRADED_ALERT
+    if not f_rows and not a_rows and not pending_alert:
         return
 
     frames = []
@@ -310,8 +416,16 @@ def flush_batch(conn, cfg):
             a["bufferedOffline"] = True
         audits.append(a)
 
-    body = json.dumps({"frames": frames, "auditLogs": audits}).encode("utf-8")
+    payload_obj = {"agentVersion": AGENT_VERSION, "frames": frames, "auditLogs": audits}
+    if pending_alert:
+        payload_obj["degradedAlert"] = pending_alert
+    body = json.dumps(payload_obj).encode("utf-8")
     post_ingest_keepalive(cfg["hub_url"], cfg["api_key"], body)
+
+    if pending_alert:
+        with STATE_LOCK:
+            if PENDING_DEGRADED_ALERT is pending_alert:
+                PENDING_DEGRADED_ALERT = None
 
     with DB_LOCK:
         if f_rows:
@@ -369,9 +483,116 @@ def sync_bpf_maps():
             pass
 
 
+def run_xdp_auto_recovery(conn, iface):
+    """If xdpAttached is False after bootstrap completes, run install-deps.sh then retry seed-bpf-maps.py up to 2 times."""
+    global PENDING_DEGRADED_ALERT
+    shield_dir = "/opt/avelix-shield"
+    deps_script = os.path.join(shield_dir, "install-deps.sh")
+    seeder = os.path.join(shield_dir, "seed-bpf-maps.py")
+    if not (os.path.isdir(shield_dir) and os.path.isfile(seeder)):
+        return True
+
+    logs = []
+    for attempt in (1, 2):
+        logs.append(f"--- Auto-recovery attempt {attempt}/2 ---")
+        try:
+            if os.path.isfile(deps_script):
+                res_deps = subprocess.run(
+                    ["bash", deps_script],
+                    cwd=shield_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                logs.append(f"[install-deps.sh exit={res_deps.returncode}]\n{(res_deps.stdout + res_deps.stderr)[-2000:]}")
+            if os.path.isfile(os.path.join(shield_dir, "Makefile")):
+                env = os.environ.copy()
+                env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:" + env.get("PATH", "")
+                res_make = subprocess.run(
+                    ["bash", "-c", f'make clean >/dev/null 2>&1 || true; make && make IFACE="{iface}" attach'],
+                    cwd=shield_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                logs.append(f"[make/attach exit={res_make.returncode}]\n{(res_make.stdout + res_make.stderr)[-2000:]}")
+            res_seed = subprocess.run(
+                ["python3", seeder],
+                cwd=shield_dir,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            logs.append(f"[seed-bpf-maps.py exit={res_seed.returncode}]\n{(res_seed.stdout + res_seed.stderr)[-1500:]}")
+        except Exception as exc:
+            logs.append(f"[attempt {attempt} exception] {exc}")
+
+        if check_xdp_attached(iface):
+            enqueue_audit(
+                conn,
+                {
+                    "timestamp": int(time.time()),
+                    "eventType": "optimization",
+                    "vector": "XDP Auto-Recovery",
+                    "rxPps": 0,
+                    "dropPps": 0,
+                    "autobanCount": 0,
+                    "bufferedOffline": False,
+                    "message": f"Auto-recovery succeeded on attempt {attempt}/2; XDP attached to {iface}.",
+                },
+            )
+            return True
+
+    err_log = "\n".join(logs)[-12000:]
+    with STATE_LOCK:
+        PENDING_DEGRADED_ALERT = {
+            "failureReason": f"XDP failed to attach on {iface} after 2 auto-recovery retries",
+            "errorLog": err_log,
+            "timestamp": int(time.time()),
+        }
+    enqueue_audit(
+        conn,
+        {
+            "timestamp": int(time.time()),
+            "eventType": "sync",
+            "vector": "XDP Auto-Recovery",
+            "rxPps": 0,
+            "dropPps": 0,
+            "autobanCount": 0,
+            "bufferedOffline": False,
+            "message": f"Auto-recovery failed after 2 retries on {iface}; DEGRADED_ALERT escalated to Super Admin.",
+        },
+    )
+    return False
+
+
+AUTO_RECOVERY_LOCK = threading.Lock()
+AUTO_RECOVERY_IN_FLIGHT = False
+
+
+def _trigger_auto_recovery_bg(conn, iface):
+    global AUTO_RECOVERY_IN_FLIGHT
+    with AUTO_RECOVERY_LOCK:
+        if AUTO_RECOVERY_IN_FLIGHT:
+            return
+        AUTO_RECOVERY_IN_FLIGHT = True
+
+    def _worker():
+        global AUTO_RECOVERY_IN_FLIGHT
+        try:
+            run_xdp_auto_recovery(conn, iface)
+        finally:
+            with AUTO_RECOVERY_LOCK:
+                AUTO_RECOVERY_IN_FLIGHT = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def collector_loop(conn, iface):
     global LAST_FRAME
     sync_bpf_maps()
+    auto_recovery_ran_for_degraded = False
     last_seed_mono = time.monotonic()
     prev_rx = prev_pass = prev_drop = None
     prev_cpu_tot, prev_cpu_idle = read_cpu_sample()
@@ -384,6 +605,11 @@ def collector_loop(conn, iface):
         if now_mono - last_seed_mono >= 30.0:
             sync_bpf_maps()
             last_seed_mono = now_mono
+        if check_xdp_attached(iface):
+            auto_recovery_ran_for_degraded = False
+        elif not auto_recovery_ran_for_degraded and not os.path.isfile("/var/lib/avelix/xdp-pending"):
+            auto_recovery_ran_for_degraded = True
+            _trigger_auto_recovery_bg(conn, iface)
         dt = max(now_mono - prev_mono, 0.5)
         prev_mono = now_mono
 
@@ -508,6 +734,7 @@ def make_handler(conn, iface):
             payload = json.dumps(
                 {
                     "status": "ok",
+                    "agentVersion": AGENT_VERSION,
                     "iface": iface,
                     "xdpAttached": frame.get("xdpAttached", False),
                     "tcAttached": frame.get("tcAttached", False),

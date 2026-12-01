@@ -18,14 +18,24 @@ SNAPSHOT_FILE = os.environ.get("AVELIX_PORT_SNAPSHOT", "/var/lib/avelix/ports-sn
 
 
 def find_bpftool():
-    for candidate in [
-        shutil.which("bpftool"),
+    candidates = [
         "/usr/local/sbin/bpftool",
+        shutil.which("bpftool"),
         "/usr/sbin/bpftool",
         "/sbin/bpftool",
-    ]:
-        if candidate and os.path.exists(candidate):
-            return candidate
+        *sorted(glob.glob("/usr/lib/linux-tools/*/bpftool")),
+        *sorted(glob.glob("/usr/lib/linux-tools-*/bpftool")),
+    ]
+    for candidate in candidates:
+        if not candidate or not os.path.exists(candidate):
+            continue
+        for flag in ("version", "--version"):
+            try:
+                res = subprocess.run([candidate, flag], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+                if res.returncode == 0:
+                    return candidate
+            except Exception:
+                pass
     return None
 
 
@@ -102,27 +112,28 @@ def detect_listening_ports() -> list[tuple[int, int]]:
     return results
 
 
-def detect_admin_ips(hub_url: str) -> set[str]:
+def detect_admin_ips(hub_url: str, ssh_ports: set[int] | None = None) -> set[str]:
     ips = set()
     for var in ["SSH_CLIENT", "SSH_CONNECTION"]:
         val = os.environ.get(var, "").strip()
         if val:
             ips.add(val.split()[0])
-    try:
-        out = subprocess.check_output(
-            ["ss", "-H", "-tn", "state", "established", "(", "sport", "=", ":22", ")"],
-            text=True,
-            timeout=3,
-        )
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 4:
-                ip = re.sub(r":\d+$", "", parts[3]).strip("[]")
-                if ip.startswith("::ffff:"):
-                    ip = ip[7:]
-                ips.add(ip)
-    except Exception:
-        pass
+    for ssh_port in sorted(ssh_ports or {22}):
+        try:
+            out = subprocess.check_output(
+                ["ss", "-H", "-tn", "state", "established", "(", "sport", "=", f":{ssh_port}", ")"],
+                text=True,
+                timeout=3,
+            )
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    ip = re.sub(r":\d+$", "", parts[3]).strip("[]")
+                    if ip.startswith("::ffff:"):
+                        ip = ip[7:]
+                    ips.add(ip)
+        except Exception:
+            pass
     if hub_url:
         try:
             host = urllib.parse.urlparse(hub_url).hostname
@@ -176,7 +187,9 @@ def collect_target_ports(env: dict[str, str]) -> set[tuple[int, int]]:
 
 
 def save_snapshot(ports: set[tuple[int, int]]):
-    os.makedirs(os.path.dirname(SNAPSHOT_FILE), exist_ok=True)
+    snap_dir = os.path.dirname(SNAPSHOT_FILE)
+    if snap_dir:
+        os.makedirs(snap_dir, exist_ok=True)
     payload = {
         "ports": [{"port": p, "proto": pr} for p, pr in sorted(ports)],
     }
@@ -242,7 +255,7 @@ def main():
 
     allow_map = os.path.join(PIN_DIR, "allow_v4")
     if os.path.exists(allow_map):
-        for ip in sorted(detect_admin_ips(env.get("AVELIX_HUB_URL", ""))):
+        for ip in sorted(detect_admin_ips(env.get("AVELIX_HUB_URL", ""), detect_ssh_ports())):
             key = struct.pack("<I", 32) + socket.inet_aton(ip)
             run_bpftool(
                 bpftool,
