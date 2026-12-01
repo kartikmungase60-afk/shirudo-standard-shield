@@ -683,12 +683,14 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             count_stat(STAT_ICMP_LIMIT_DROP, pkt_len);
             return XDP_DROP;
         }
-        if (proto == IPPROTO_TCP && is_outbound_tcp && pkt_len < 1000 && cur_total > tcp_small_ban) {
+        if (proto == IPPROTO_TCP && is_outbound_tcp && dport < EPHEMERAL_PORT_MIN &&
+            pkt_len < 1000 && cur_total > tcp_small_ban) {
             dynamic_ban(src_ip, BAN_TOTAL_PPS, ban_ttl_ns, now, pkt_len);
             count_stat(STAT_GLOBAL_CAP_DROP, pkt_len);
             return XDP_DROP;
         }
-        int is_bulk_tcp_transfer = (proto == IPPROTO_TCP && is_outbound_tcp && pkt_len >= 1000);
+        int is_bulk_tcp_transfer = (proto == IPPROTO_TCP && is_outbound_tcp &&
+                                    (pkt_len >= 1000 || dport >= EPHEMERAL_PORT_MIN));
         if (!is_bulk_tcp_transfer && cur_total > ban_total_pps) {
             dynamic_ban(src_ip, BAN_TOTAL_PPS, ban_ttl_ns, now, pkt_len);
             count_stat(STAT_GLOBAL_CAP_DROP, pkt_len);
