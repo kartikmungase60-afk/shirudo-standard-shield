@@ -167,11 +167,11 @@ def collect_target_ports(env: dict[str, str]) -> set[tuple[int, int]]:
     ports.add((8080, 6))
     if 1 <= target_port <= 65535:
         ports.add((target_port, 6))
-        ports.add((target_port, 17))
+        if shield_type == "Tunneling":
+            ports.add((target_port, 17))
     if shield_type == "API":
         ports.add((80, 6))
         ports.add((443, 6))
-        ports.add((443, 17))
     for p, proto in detect_listening_ports():
         ports.add((p, proto))
 
@@ -180,7 +180,12 @@ def collect_target_ports(env: dict[str, str]) -> set[tuple[int, int]]:
             with open(SNAPSHOT_FILE, "r", encoding="utf-8") as fh:
                 snap = json.load(fh)
             for item in snap.get("ports", []):
-                ports.add((int(item["port"]), int(item["proto"])))
+                p_num = int(item["port"])
+                pr_num = int(item["proto"])
+                # Never re-open stale closed UDP snapshot ports unless Tunneling or actively listening
+                if pr_num == 17 and shield_type != "Tunneling":
+                    continue
+                ports.add((p_num, pr_num))
         except Exception:
             pass
     return ports
@@ -246,6 +251,17 @@ def main():
     shield_type = env.get("AVELIX_SHIELD_TYPE", "API")
     allowed_map = os.path.join(PIN_DIR, "allowed_ports")
     if os.path.exists(allowed_map):
+        try:
+            dump_out = subprocess.check_output([bpftool, "-j", "map", "dump", "pinned", allowed_map], text=True, timeout=3)
+            for row in json.loads(dump_out):
+                raw_key = row.get("key")
+                if isinstance(raw_key, list) and len(raw_key) >= 3:
+                    kbytes = bytes(int(x, 16) for x in raw_key[:4])
+                    existing_port, existing_proto = struct.unpack("<HB", kbytes[:3])
+                    if existing_proto == 17 and (existing_port, 17) not in ports_to_allow:
+                        run_bpftool(bpftool, ["map", "delete", "pinned", allowed_map, "key", "hex", *hex_bytes(kbytes)])
+        except Exception:
+            pass
         for port, proto in sorted(ports_to_allow):
             key = struct.pack("<HBB", port, proto, 0)
             run_bpftool(
@@ -265,27 +281,28 @@ def main():
     cfg_map = os.path.join(PIN_DIR, "cfg_map")
     if os.path.exists(cfg_map):
         enforce_mc = 1 if shield_type == "Plugin" else 0
+        is_tunnel = shield_type == "Tunneling"
         # Match struct shield_cfg (80 bytes) in xdp_ddos.h
         cfg_bytes = struct.pack(
             "<QQIIIIIIIIIIIIIIBB6B",
-            120_000_000_000,  # ban_ttl_ns
-            180_000_000_000,  # flow_ttl_ns
-            300,              # ban_syn_pps
-            2000,             # ban_udp_pps
-            60,               # ban_icmp_pps
-            100000,           # ban_total_pps
-            15,               # ban_malformed_pps
-            500,              # soft_udp_pps
-            2048,             # soft_udp_kbps
-            10000,            # global_syn_pps
-            5000,             # global_syn_burst
-            10000,            # global_udp_pps
-            5000,             # global_udp_burst
-            65536,            # global_udp_kbps
-            300,              # global_icmp_pps
-            150,              # global_icmp_burst
-            enforce_mc,       # enforce_tcpshield_mc
-            0,                # enable_closed_port_drop (disabled by default: never block/drop ports; keep flood rate-limiting & blacklisting active)
+            300_000_000_000,               # ban_ttl_ns (5m ban)
+            180_000_000_000,               # flow_ttl_ns
+            300,                           # ban_syn_pps
+            300 if is_tunnel else 100,     # ban_udp_pps
+            60,                            # ban_icmp_pps
+            100000,                        # ban_total_pps
+            15,                            # ban_malformed_pps
+            10,                            # soft_udp_pps (instant ban threshold on closed UDP ports)
+            4096 if is_tunnel else 1024,   # soft_udp_kbps (per-IP UDP byte flood ban threshold)
+            10000,                         # global_syn_pps
+            5000,                          # global_syn_burst
+            5000 if is_tunnel else 1000,   # global_udp_pps
+            1500 if is_tunnel else 250,    # global_udp_burst
+            16384 if is_tunnel else 4096,  # global_udp_kbps
+            300,                           # global_icmp_pps
+            150,                           # global_icmp_burst
+            enforce_mc,                    # enforce_tcpshield_mc
+            0,                             # enable_closed_port_drop (UDP closed-port drops enforced directly)
             0, 0, 0, 0, 0, 0,
         )
         run_bpftool(
