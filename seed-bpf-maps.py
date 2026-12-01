@@ -287,20 +287,20 @@ def main():
             "<QQIIIIIIIIIIIIIIBB6B",
             300_000_000_000,               # ban_ttl_ns (5m ban)
             180_000_000_000,               # flow_ttl_ns
-            300,                           # ban_syn_pps
-            300 if is_tunnel else 100,     # ban_udp_pps
-            60,                            # ban_icmp_pps
-            100000,                        # ban_total_pps
-            15,                            # ban_malformed_pps
-            10,                            # soft_udp_pps (instant ban threshold on closed UDP ports)
-            4096 if is_tunnel else 1024,   # soft_udp_kbps (per-IP UDP byte flood ban threshold)
-            10000,                         # global_syn_pps
-            5000,                          # global_syn_burst
-            5000 if is_tunnel else 1000,   # global_udp_pps
-            1500 if is_tunnel else 250,    # global_udp_burst
-            16384 if is_tunnel else 4096,  # global_udp_kbps
-            300,                           # global_icmp_pps
-            150,                           # global_icmp_burst
+            50,                            # ban_syn_pps (SYN & unestablished TCP flood per-IP ban)
+            200 if is_tunnel else 50,      # ban_udp_pps
+            15,                            # ban_icmp_pps
+            5000 if is_tunnel else 3000,   # ban_total_pps
+            5,                             # ban_malformed_pps
+            5,                             # soft_udp_pps (instant ban threshold on closed UDP ports)
+            2048 if is_tunnel else 512,    # soft_udp_kbps (per-IP UDP byte flood ban threshold)
+            1500,                          # global_syn_pps
+            300,                           # global_syn_burst
+            3000 if is_tunnel else 400,    # global_udp_pps
+            800 if is_tunnel else 100,     # global_udp_burst
+            12288 if is_tunnel else 2048,  # global_udp_kbps
+            50,                            # global_icmp_pps
+            20,                            # global_icmp_burst
             enforce_mc,                    # enforce_tcpshield_mc
             0,                             # enable_closed_port_drop (UDP closed-port drops enforced directly)
             0, 0, 0, 0, 0, 0,
