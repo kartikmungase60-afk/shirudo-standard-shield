@@ -210,8 +210,15 @@ collect_missing_deps
 
 if [ "${#MISSING_DEPS[@]}" -gt 0 ]; then
   log "Missing or incomplete dependencies detected: ${MISSING_DEPS[*]}"
+  $SUDO mkdir -p /var/lib/avelix
+  PKG_MANIFEST="/var/lib/avelix/installed-packages.list"
   if command -v apt-get >/dev/null 2>&1; then
     heal_apt_state
+    for PKG in clang llvm libbpf-dev linux-libc-dev bpftool; do
+      if ! dpkg -s "$PKG" >/dev/null 2>&1; then
+        echo "$PKG" | $SUDO tee -a "$PKG_MANIFEST" >/dev/null
+      fi
+    done
 
     log "Updating apt package index and installing dependencies (Debian/Ubuntu)..."
     local_dpkg_opts=(-o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold")

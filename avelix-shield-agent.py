@@ -3,6 +3,7 @@
 
 import glob
 import hashlib
+import hmac
 import http.client
 import http.server
 import json
@@ -20,7 +21,7 @@ DEFAULT_ENV_FILE = "/etc/avelix-shield/.env"
 DEFAULT_DB_PATH = "/var/lib/avelix/buffer.db"
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 19090
-SHIELD_BUNDLE_SEMVER = "2.5.1"
+SHIELD_BUNDLE_SEMVER = "2.6.0"
 SHIELD_BUNDLE_FILES = (
     "Makefile",
     "avelix-shield-agent.py",
@@ -53,11 +54,28 @@ def compute_bundle_version():
 
 AGENT_VERSION = compute_bundle_version()
 
+
+def read_machine_id():
+    for candidate in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(candidate, "r", encoding="utf-8") as fh:
+                val = fh.read().strip()
+                if val:
+                    return val
+        except OSError:
+            pass
+    return socket.gethostname()
+
+
+MACHINE_ID = read_machine_id()
+
 STATE_LOCK = threading.Lock()
 LAST_FRAME = {}
 LAST_SYNC_AT = 0
 LAST_ERR = ""
 PENDING_DEGRADED_ALERT = None
+SELF_DESTRUCT_LOCK = threading.Lock()
+SELF_DESTRUCT_STARTED = False
 
 
 def load_config():
@@ -350,15 +368,15 @@ _HTTP_CONN = None
 _HTTP_HOST = None
 
 
-def post_ingest_keepalive(hub_url, api_key, body):
+def post_hub_json(hub_url, path_suffix, api_key, body):
     global _HTTP_CONN, _HTTP_HOST
     parsed = urllib.parse.urlparse(hub_url)
     host = parsed.netloc
-    path = (parsed.path.rstrip("/") or "") + "/api/v1/ddos/ingest"
+    path = (parsed.path.rstrip("/") or "") + path_suffix
     headers = {
         "Content-Type": "application/json",
         "Authorization": "Bearer " + api_key,
-        "User-Agent": "AvelixShield-Agent/1.1",
+        "User-Agent": "AvelixShield-Agent/2.6",
         "Connection": "keep-alive",
     }
     with _HTTP_CONN_LOCK:
@@ -377,10 +395,21 @@ def post_ingest_keepalive(hub_url, api_key, body):
             try:
                 _HTTP_CONN.request("POST", path, body=body, headers=headers)
                 resp = _HTTP_CONN.getresponse()
-                resp.read()
+                raw_resp = resp.read()
+                parsed_json = None
+                if raw_resp:
+                    try:
+                        parsed_json = json.loads(raw_resp.decode("utf-8", errors="ignore"))
+                    except Exception:
+                        parsed_json = None
                 if resp.status < 200 or resp.status >= 300:
+                    data_section = parsed_json.get("data", parsed_json) if isinstance(parsed_json, dict) else None
+                    if isinstance(data_section, dict) and data_section.get("command") == "SELF_DESTRUCT":
+                        return data_section
                     raise RuntimeError(f"hub HTTP {resp.status}")
-                return
+                if isinstance(parsed_json, dict):
+                    return parsed_json.get("data", parsed_json)
+                return {}
             except Exception:
                 try:
                     _HTTP_CONN.close()
@@ -389,6 +418,180 @@ def post_ingest_keepalive(hub_url, api_key, body):
                 _HTTP_CONN = None
                 if attempt == 1:
                     raise
+
+
+def verify_self_destruct_signature(api_key, payload):
+    if not isinstance(payload, dict) or payload.get("command") != "SELF_DESTRUCT":
+        return False
+    shield_id = str(payload.get("shieldId") or "").strip()
+    nonce = str(payload.get("nonce") or "").strip()
+    signature = str(payload.get("signature") or "").strip().lower()
+    try:
+        issued_at = int(payload.get("issuedAt") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not shield_id or not nonce or not signature or issued_at <= 0:
+        return False
+    if abs(int(time.time()) - issued_at) > 300:
+        return False
+    key_hash = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    message = f"{shield_id}:SELF_DESTRUCT:{issued_at}:{nonce}".encode("utf-8")
+    expected = hmac.new(key_hash.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+
+def shred_file_unrecoverable(filepath):
+    if not os.path.lexists(filepath):
+        return
+    if os.path.islink(filepath):
+        try:
+            os.unlink(filepath)
+        except OSError:
+            pass
+        return
+    if not os.path.isfile(filepath):
+        return
+    shred_bin = shutil.which("shred")
+    if shred_bin:
+        try:
+            res = subprocess.run([shred_bin, "-uzn", "3", filepath], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            if res.returncode == 0 and not os.path.exists(filepath):
+                return
+        except Exception:
+            pass
+    try:
+        size = max(os.path.getsize(filepath), 1)
+        with open(filepath, "r+b", buffering=0) as fh:
+            for pass_idx in range(3):
+                fh.seek(0)
+                remaining = size
+                while remaining > 0:
+                    chunk_len = min(remaining, 65536)
+                    chunk = os.urandom(chunk_len) if pass_idx < 2 else (b"\x00" * chunk_len)
+                    fh.write(chunk)
+                    remaining -= chunk_len
+                fh.flush()
+                os.fsync(fh.fileno())
+            fh.truncate(0)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except OSError:
+        pass
+    try:
+        os.unlink(filepath)
+    except OSError:
+        pass
+
+
+def shred_tree_unrecoverable(root_dir):
+    if not os.path.isdir(root_dir):
+        return
+    for dirpath, _dirnames, filenames in os.walk(root_dir, topdown=False):
+        for fname in filenames:
+            shred_file_unrecoverable(os.path.join(dirpath, fname))
+    shutil.rmtree(root_dir, ignore_errors=True)
+
+
+def execute_permanent_self_destruct(conn, cfg, reason):
+    global SELF_DESTRUCT_STARTED
+    with SELF_DESTRUCT_LOCK:
+        if SELF_DESTRUCT_STARTED:
+            return
+        SELF_DESTRUCT_STARTED = True
+
+    # 1. Best-effort acknowledgment to hub before wiping local credentials
+    try:
+        ack_body = json.dumps({"agentVersion": AGENT_VERSION, "machineId": MACHINE_ID, "ackSelfDestruct": True}).encode("utf-8")
+        post_hub_json(cfg["hub_url"], "/api/v1/ddos/heartbeat", cfg["api_key"], ack_body)
+    except Exception:
+        pass
+
+    try:
+        if conn is not None:
+            conn.close()
+    except Exception:
+        pass
+
+    # 2. Disable systemd service & remove unit file so systemd never respawns
+    subprocess.run(["systemctl", "disable", "avelix-shield-agent.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    shred_file_unrecoverable("/etc/systemd/system/avelix-shield-agent.service")
+    subprocess.run(["systemctl", "daemon-reload"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    subprocess.run(["systemctl", "reset-failed", "avelix-shield-agent.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+    # 3. Detach all shield XDP and TC hooks and remove pinned BPF maps cleanly
+    try:
+        links = subprocess.check_output(["ip", "-o", "link", "show"], text=True, timeout=5)
+        for line in links.splitlines():
+            parts = line.split(":")
+            if len(parts) < 2:
+                continue
+            ifname = parts[1].strip().split("@")[0].strip()
+            if not ifname or ifname == "lo":
+                continue
+            subprocess.run(["ip", "link", "set", "dev", ifname, "xdp", "off"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            subprocess.run(["ip", "link", "set", "dev", ifname, "xdpdrv", "off"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            subprocess.run(["ip", "link", "set", "dev", ifname, "xdpgeneric", "off"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            tc_out = ""
+            try:
+                tc_out = subprocess.check_output(["tc", "filter", "show", "dev", ifname, "egress"], text=True, stderr=subprocess.DEVNULL, timeout=3)
+            except Exception:
+                pass
+            if "tc_egress_track" in tc_out or "tc_udp_egress" in tc_out:
+                subprocess.run(["tc", "filter", "del", "dev", ifname, "egress"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                subprocess.run(["tc", "qdisc", "del", "dev", ifname, "clsact"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except Exception:
+        pass
+
+    for bpf_dir in ("/sys/fs/bpf/shirudo", "/sys/fs/bpf/shirudo_xdp", "/sys/fs/bpf/shirudo_verify_tmp"):
+        shutil.rmtree(bpf_dir, ignore_errors=True)
+
+    # 4. Flush any shield iptables rules/sysctl tuning so networking returns to baseline
+    shred_file_unrecoverable("/etc/sysctl.d/99-avelix-ddos.conf")
+    subprocess.run(["sysctl", "--system"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    ipt = shutil.which("iptables")
+    if ipt:
+        subprocess.run([ipt, "-D", "INPUT", "-j", "AVELIX_SHIELD"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run([ipt, "-F", "AVELIX_SHIELD"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        subprocess.run([ipt, "-X", "AVELIX_SHIELD"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+    # 5. Uninstall ONLY shield-specific packages recorded during install-deps.sh
+    pkg_manifest = "/var/lib/avelix/installed-packages.list"
+    if os.path.isfile(pkg_manifest) and shutil.which("apt-get"):
+        try:
+            with open(pkg_manifest, "r", encoding="utf-8") as fh:
+                pkgs = sorted({line.strip() for line in fh if line.strip() and line.strip().replace("-", "").replace("_", "").isalnum()})
+            if pkgs:
+                env = os.environ.copy()
+                env["DEBIAN_FRONTEND"] = "noninteractive"
+                subprocess.run(["apt-get", "purge", "-y", "-qq", *pkgs], env=env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+                subprocess.run(["apt-get", "autoremove", "-y", "-qq"], env=env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except Exception:
+            pass
+    if os.path.islink("/usr/local/sbin/bpftool"):
+        try:
+            os.unlink("/usr/local/sbin/bpftool")
+        except OSError:
+            pass
+
+    # 6. Permanent unrecoverable overwrite & removal of all agent binaries, scripts, configs, and logs
+    for log_path in glob.glob("/var/log/avelix*"):
+        shred_file_unrecoverable(log_path)
+    shred_tree_unrecoverable("/opt/avelix-shield")
+    shred_tree_unrecoverable("/etc/avelix-shield")
+    shred_tree_unrecoverable("/var/lib/avelix")
+    shred_file_unrecoverable("/usr/local/bin/avelix-shield-agent")
+    self_path = os.path.abspath(__file__)
+    if self_path != "/usr/local/bin/avelix-shield-agent":
+        shred_file_unrecoverable(self_path)
+
+    os._exit(0)
+
+
+def handle_hub_command(conn, cfg, resp):
+    if isinstance(resp, dict) and resp.get("command") == "SELF_DESTRUCT":
+        if verify_self_destruct_signature(cfg["api_key"], resp):
+            reason = str(resp.get("reason") or "Revoked by hub")
+            execute_permanent_self_destruct(conn, cfg, reason)
 
 
 def flush_batch(conn, cfg):
@@ -416,11 +619,17 @@ def flush_batch(conn, cfg):
             a["bufferedOffline"] = True
         audits.append(a)
 
-    payload_obj = {"agentVersion": AGENT_VERSION, "frames": frames, "auditLogs": audits}
+    payload_obj = {
+        "agentVersion": AGENT_VERSION,
+        "machineId": MACHINE_ID,
+        "frames": frames,
+        "auditLogs": audits,
+    }
     if pending_alert:
         payload_obj["degradedAlert"] = pending_alert
     body = json.dumps(payload_obj).encode("utf-8")
-    post_ingest_keepalive(cfg["hub_url"], cfg["api_key"], body)
+    resp = post_hub_json(cfg["hub_url"], "/api/v1/ddos/ingest", cfg["api_key"], body)
+    handle_hub_command(conn, cfg, resp)
 
     if pending_alert:
         with STATE_LOCK:
@@ -433,6 +642,26 @@ def flush_batch(conn, cfg):
         if a_rows:
             conn.execute("DELETE FROM hub_sync_audits WHERE id <= ?", (a_rows[-1][0],))
         conn.commit()
+
+
+def heartbeat_loop(conn, iface):
+    while True:
+        cfg = load_config()
+        if cfg["hub_url"] and cfg["api_key"]:
+            try:
+                hb_body = json.dumps(
+                    {
+                        "agentVersion": AGENT_VERSION,
+                        "machineId": MACHINE_ID,
+                        "xdpAttached": check_xdp_attached(iface),
+                        "tcAttached": check_tc_attached(iface),
+                    }
+                ).encode("utf-8")
+                resp = post_hub_json(cfg["hub_url"], "/api/v1/ddos/heartbeat", cfg["api_key"], hb_body)
+                handle_hub_command(conn, cfg, resp)
+            except Exception:
+                pass
+        time.sleep(10)
 
 
 def sync_loop(conn):
@@ -776,6 +1005,7 @@ def main():
     )
     threading.Thread(target=collector_loop, args=(conn, iface), daemon=True).start()
     threading.Thread(target=sync_loop, args=(conn,), daemon=True).start()
+    threading.Thread(target=heartbeat_loop, args=(conn, iface), daemon=True).start()
 
     class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True
