@@ -19,16 +19,9 @@ verify: xdp_ddos.bpf.o
 	rm -rf /sys/fs/bpf/shirudo_verify_tmp
 	@echo "eBPF verifier check PASSED."
 
-attach: xdp_ddos.bpf.o
-	@if [ -z "$(IFACE)" ]; then echo "Error: could not detect default interface (set IFACE=...)"; exit 1; fi
-	ip link set dev "$(IFACE)" xdp off 2>/dev/null || true
-	rm -rf $(PIN_DIR)
-	mkdir -p $(PIN_DIR)
-	$(BPFTOOL) prog loadall xdp_ddos.bpf.o $(PIN_DIR) pinmaps $(PIN_DIR)
-	@if [ -f seed-bpf-maps.py ]; then python3 seed-bpf-maps.py; fi
-	ip link set dev "$(IFACE)" xdpdrv pinned $(PIN_DIR)/xdp_ddos_shield || ip link set dev "$(IFACE)" xdpgeneric pinned $(PIN_DIR)/xdp_ddos_shield
-	tc qdisc replace dev "$(IFACE)" clsact
-	tc filter replace dev "$(IFACE)" egress bpf da pinned $(PIN_DIR)/tc_egress_track
+.PHONY: attach
+attach:
+	BPFTOOL="$(BPFTOOL)" python3 activate-shield.py install "$(IFACE)" --pins "$(PIN_DIR)"
 
 stats:
 	$(BPFTOOL) map dump pinned $(PIN_DIR)/stats

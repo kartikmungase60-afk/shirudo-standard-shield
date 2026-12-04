@@ -94,7 +94,7 @@ def hex_bytes(raw: bytes) -> list[str]:
 
 
 def run_bpftool(bpftool, args):
-    subprocess.run([bpftool, *args], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run([bpftool, *args], check=True, stdout=subprocess.DEVNULL)
 
 
 def detect_ssh_ports() -> set[int]:
@@ -265,6 +265,8 @@ def ensure_firewall_allows(ports: set[tuple[int, int]]):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--snapshot", action="store_true", help="Only snapshot current listening ports before service changes")
+    parser.add_argument("--stage", action="store_true", help="Populate candidate maps without modifying the host firewall or snapshot")
+    parser.add_argument("--host-only", action="store_true", help="Apply host firewall and snapshot after activation")
     args = parser.parse_args()
 
     env = load_env()
@@ -275,12 +277,17 @@ def main():
         print(json.dumps({"snapshotPorts": sorted([f"{p}/{'tcp' if pr == 6 else 'udp'}" for p, pr in ports_to_allow])}))
         return
 
-    save_snapshot(ports_to_allow)
-    ensure_firewall_allows(ports_to_allow)
+    if not args.stage:
+        save_snapshot(ports_to_allow)
+        ensure_firewall_allows(ports_to_allow)
+    if args.host_only:
+        return
 
-    bpftool = find_bpftool()
+    bpftool = os.environ.get("BPFTOOL") or find_bpftool()
     if not bpftool or not os.path.isdir(PIN_DIR):
-        raise SystemExit(0)
+        if args.stage:
+            raise RuntimeError("candidate map directory or bpftool unavailable")
+        return
 
     shield_type = env.get("AVELIX_SHIELD_TYPE", "API")
     allowed_map = os.path.join(PIN_DIR, "allowed_ports")

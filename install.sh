@@ -11,20 +11,20 @@ if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
   SUDO="sudo"
 fi
 
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo bash "$SCRIPT_DIR/install.sh" "$@"
+fi
+mkdir -p /var/lib/avelix
+exec 9>/var/lib/avelix/installation.lock
+flock -x 9
+
 STOPPED_FILE="/var/lib/avelix/stopped-services.list"
 INSTALL_OWNED_STOPPED=0
-XDP_WATCHDOG_ARMED=0
 INSTALL_COMPLETE=0
 
 cleanup_install() {
   local exit_code=$?
   if [ "$exit_code" -ne 0 ] || [ "$INSTALL_COMPLETE" -ne 1 ]; then
-    if [ "$XDP_WATCHDOG_ARMED" -eq 1 ]; then
-      if [ -n "${IFACE:-}" ]; then
-        $SUDO ip link set dev "$IFACE" xdp off 2>/dev/null || true
-      fi
-      $SUDO rm -f /var/lib/avelix/xdp-pending 2>/dev/null || true
-    fi
     if [ "$INSTALL_OWNED_STOPPED" -eq 1 ] && [ -f "$STOPPED_FILE" ]; then
       while IFS= read -r SVC; do
         [ -n "$SVC" ] || continue
@@ -75,18 +75,12 @@ if [ "${#MISSING_BUILD_TOOLS[@]}" -gt 0 ]; then
   exit 1
 fi
 
-$SUDO mkdir -p /opt/avelix-shield /etc/avelix-shield /var/lib/avelix
-if [ "$SCRIPT_DIR" != "/opt/avelix-shield" ]; then
-  $SUDO cp -r "$SCRIPT_DIR/." /opt/avelix-shield/
-  cd /opt/avelix-shield
-fi
-
+install -d -m 0755 -o root -g root /opt/avelix-shield
+mkdir -p /etc/avelix-shield /var/lib/avelix
 IFACE="$(ip route show default | awk '/default/ {print $5; exit}')"
 IFACE="${IFACE:-eth0}"
 
-if [ -f /opt/avelix-shield/seed-bpf-maps.py ]; then
-  $SUDO python3 /opt/avelix-shield/seed-bpf-maps.py --snapshot || true
-fi
+python3 "$SCRIPT_DIR/seed-bpf-maps.py" --snapshot
 
 if [ "${AVELIX_RESTART_SERVICES:-1}" = "1" ] && [ "${AVELIX_PAUSE_CONFLICTS:-0}" = "1" ]; then
   $SUDO rm -f "$STOPPED_FILE"
@@ -101,18 +95,6 @@ if [ "${AVELIX_RESTART_SERVICES:-1}" = "1" ] && [ "${AVELIX_PAUSE_CONFLICTS:-0}"
   done
 fi
 
-echo "[install] Building Shirudo eBPF/XDP kernel shield in $(pwd)..."
-$SUDO make clean >/dev/null 2>&1 || true
-if ! $SUDO make; then
-  echo "[install][ERROR] eBPF/XDP compilation failed (make exited with error)." >&2
-  exit 1
-fi
-
-if [ ! -f /opt/avelix-shield/xdp_ddos.bpf.o ]; then
-  echo "[install][ERROR] Expected compiled object /opt/avelix-shield/xdp_ddos.bpf.o was not produced." >&2
-  exit 1
-fi
-
 if [ -f /etc/avelix-shield/.env ]; then
   set -a
   # shellcheck disable=SC1091
@@ -121,19 +103,17 @@ if [ -f /etc/avelix-shield/.env ]; then
 fi
 
 echo "[install] Attaching XDP and TC hooks on ${IFACE}..."
-$SUDO touch /var/lib/avelix/xdp-pending
-XDP_WATCHDOG_ARMED=1
-$SUDO nohup bash -c "sleep 45; if [ -f /var/lib/avelix/xdp-pending ]; then ip link set dev '$IFACE' xdp off 2>/dev/null || true; rm -f /var/lib/avelix/xdp-pending; fi" </dev/null >/dev/null 2>&1 &
+AVELIX_RELEASE_LOCKED=1 BPFTOOL="$BPFTOOL_BIN" python3 "$SCRIPT_DIR/activate-shield.py" install "$IFACE"
 
-if ! $SUDO make IFACE="$IFACE" BPFTOOL="$BPFTOOL_BIN" attach; then
-  echo "[install][ERROR] Failed to load/attach XDP and TC hooks on ${IFACE}." >&2
-  exit 1
+if [ "$SCRIPT_DIR" != "/opt/avelix-shield" ]; then
+  for file in Makefile activate-shield.py avelix-shield-agent.py install-deps.sh install.sh seed-bpf-maps.py xdp_ddos.bpf.c xdp_ddos.bpf.o xdp_ddos.h dependencies.json requirements.txt README.md; do
+    case "$file" in *.sh|*.py) mode=755 ;; *) mode=644 ;; esac
+    next=$(mktemp /opt/avelix-shield/.publish-XXXXXX)
+    install -m "$mode" "$SCRIPT_DIR/$file" "$next"
+    mv -fT "$next" "/opt/avelix-shield/$file"
+  done
 fi
-
-if [ -f /opt/avelix-shield/seed-bpf-maps.py ]; then
-  echo "[install] Seeding BPF maps..."
-  $SUDO env AVELIX_SHIELD_TYPE="${AVELIX_SHIELD_TYPE:-API}" AVELIX_TARGET_PORT="${AVELIX_TARGET_PORT:-443}" python3 /opt/avelix-shield/seed-bpf-maps.py
-fi
+python3 /opt/avelix-shield/seed-bpf-maps.py --host-only
 
 if [ -f /etc/avelix-shield/.env ] && [ -f /opt/avelix-shield/avelix-shield-agent.py ]; then
   $SUDO cp /opt/avelix-shield/avelix-shield-agent.py /usr/local/bin/avelix-shield-agent
@@ -152,8 +132,6 @@ if [ "$INSTALL_OWNED_STOPPED" -eq 1 ] && [ -f "$STOPPED_FILE" ]; then
   $SUDO rm -f "$STOPPED_FILE"
 fi
 
-$SUDO rm -f /var/lib/avelix/xdp-pending
-XDP_WATCHDOG_ARMED=0
 INSTALL_COMPLETE=1
 
 echo "[install] Shirudo shield bootstrap finished."

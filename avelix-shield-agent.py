@@ -23,9 +23,10 @@ DEFAULT_ENV_FILE = "/etc/avelix-shield/.env"
 DEFAULT_DB_PATH = "/var/lib/avelix/buffer.db"
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 19090
-SHIELD_BUNDLE_SEMVER = "2.6.1"
+SHIELD_BUNDLE_SEMVER = "2.6.2"
 SHIELD_BUNDLE_FILES = (
     "Makefile",
+    "activate-shield.py",
     "avelix-shield-agent.py",
     "install-deps.sh",
     "install.sh",
@@ -121,19 +122,34 @@ def detect_iface():
     return "eth0"
 
 
+def installed_hook_id(iface, hook):
+    try:
+        with open("/var/lib/avelix/active-hooks.json", encoding="utf-8") as fh:
+            record = json.load(fh)
+        return record[hook] if record["iface"] == iface and record["release"] == AGENT_VERSION else 0
+    except (OSError, ValueError, KeyError):
+        return 0
+
+
 def check_xdp_attached(iface):
     try:
-        out = subprocess.check_output(["ip", "link", "show", "dev", iface], text=True, timeout=3)
-        return "xdp" in out
-    except Exception:
+        link = json.loads(subprocess.check_output(["ip", "-j", "-d", "link", "show", "dev", iface], timeout=3))[0]
+        expected = installed_hook_id(iface, "xdp")
+        if not expected and not os.path.exists("/opt/avelix-shield/activate-shield.py"):
+            return bool(link.get("xdp", {}).get("prog", {}).get("id"))
+        return bool(expected and link.get("xdp", {}).get("prog", {}).get("id") == expected)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return False
 
 
 def check_tc_attached(iface):
     try:
-        out = subprocess.check_output(["tc", "filter", "show", "dev", iface, "egress"], text=True, timeout=3)
-        return ("tc_udp_egress" in out) or ("tc_egress_track" in out) or ("bpf" in out)
-    except Exception:
+        rows = json.loads(subprocess.check_output(["tc", "-j", "filter", "show", "dev", iface, "egress"], timeout=3))
+        expected = installed_hook_id(iface, "tc")
+        if not expected and not os.path.exists("/opt/avelix-shield/activate-shield.py"):
+            return any(row.get("kind") == "bpf" for row in rows)
+        return bool(expected and any(row.get("options", {}).get("prog", {}).get("id", row.get("options", {}).get("id")) == expected for row in rows))
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
 
@@ -715,70 +731,20 @@ def sync_bpf_maps():
 
 
 def run_xdp_auto_recovery(conn, iface):
-    """If xdpAttached is False after bootstrap completes, run install-deps.sh then retry seed-bpf-maps.py up to 2 times."""
     global PENDING_DEGRADED_ALERT
-    shield_dir = "/opt/avelix-shield"
-    deps_script = os.path.join(shield_dir, "install-deps.sh")
-    seeder = os.path.join(shield_dir, "seed-bpf-maps.py")
-    if not (os.path.isdir(shield_dir) and os.path.isfile(seeder)):
-        return True
-
-    logs = []
-    for attempt in (1, 2):
-        logs.append(f"--- Auto-recovery attempt {attempt}/2 ---")
-        try:
-            if os.path.isfile(deps_script):
-                res_deps = subprocess.run(
-                    ["bash", deps_script],
-                    cwd=shield_dir,
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                )
-                logs.append(f"[install-deps.sh exit={res_deps.returncode}]\n{(res_deps.stdout + res_deps.stderr)[-2000:]}")
-            if os.path.isfile(os.path.join(shield_dir, "Makefile")):
-                env = os.environ.copy()
-                env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:" + env.get("PATH", "")
-                res_make = subprocess.run(
-                    ["bash", "-c", f'make clean >/dev/null 2>&1 || true; make && make IFACE="{iface}" attach'],
-                    cwd=shield_dir,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                )
-                logs.append(f"[make/attach exit={res_make.returncode}]\n{(res_make.stdout + res_make.stderr)[-2000:]}")
-            res_seed = subprocess.run(
-                ["python3", seeder],
-                cwd=shield_dir,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            logs.append(f"[seed-bpf-maps.py exit={res_seed.returncode}]\n{(res_seed.stdout + res_seed.stderr)[-1500:]}")
-        except Exception as exc:
-            logs.append(f"[attempt {attempt} exception] {exc}")
-
-        if check_xdp_attached(iface):
-            enqueue_audit(
-                conn,
-                {
-                    "timestamp": int(time.time()),
-                    "eventType": "optimization",
-                    "vector": "XDP Auto-Recovery",
-                    "rxPps": 0,
-                    "dropPps": 0,
-                    "autobanCount": 0,
-                    "bufferedOffline": False,
-                    "message": f"Auto-recovery succeeded on attempt {attempt}/2; XDP attached to {iface}.",
-                },
-            )
+    try:
+        result = subprocess.run(
+            ["python3", "/opt/avelix-shield/activate-shield.py", "repair", iface],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+        )
+        if result.returncode == 0 and check_xdp_attached(iface) and check_tc_attached(iface):
             return True
-
-    err_log = "\n".join(logs)[-12000:]
+        err_log = result.stdout[-12000:]
+    except (OSError, subprocess.SubprocessError) as error:
+        err_log = str(error)
     with STATE_LOCK:
         PENDING_DEGRADED_ALERT = {
-            "failureReason": f"XDP failed to attach on {iface} after 2 auto-recovery retries",
+            "failureReason": f"Shirudo hook verification failed on {iface}",
             "errorLog": err_log,
             "timestamp": int(time.time()),
         }
@@ -792,7 +758,7 @@ def run_xdp_auto_recovery(conn, iface):
             "dropPps": 0,
             "autobanCount": 0,
             "bufferedOffline": False,
-            "message": f"Auto-recovery failed after 2 retries on {iface}; DEGRADED_ALERT escalated to Super Admin.",
+            "message": f"Verified activation failed on {iface}; DEGRADED_ALERT escalated to Super Admin.",
         },
     )
     return False
@@ -836,9 +802,9 @@ def collector_loop(conn, iface):
         if now_mono - last_seed_mono >= 30.0:
             sync_bpf_maps()
             last_seed_mono = now_mono
-        if check_xdp_attached(iface):
+        if check_xdp_attached(iface) and check_tc_attached(iface):
             auto_recovery_ran_for_degraded = False
-        elif not auto_recovery_ran_for_degraded and not os.path.isfile("/var/lib/avelix/xdp-pending"):
+        elif not auto_recovery_ran_for_degraded:
             auto_recovery_ran_for_degraded = True
             _trigger_auto_recovery_bg(conn, iface)
         dt = max(now_mono - prev_mono, 0.5)
