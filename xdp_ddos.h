@@ -37,10 +37,12 @@ enum ban_reason {
     BAN_MALFORMED = 5,
 };
 
-/* allow_v4 roles: 1 = Full Admin/Hub Bypass, 2 = TCPShield Proxy CIDR */
+/* allow_v4 roles: full bypass is reserved; scoped roles never bypass parsing, ports, or global caps. */
 enum allow_role {
     ALLOW_ADMIN_FULL = 1,
     ALLOW_TCPSHIELD_PROXY = 2,
+    ALLOW_TRUSTED_RATE = 3,
+    ALLOW_PROXY_HTTP = 4,
 };
 
 struct lpm_v4_key {

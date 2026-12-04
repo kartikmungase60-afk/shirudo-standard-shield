@@ -28,7 +28,6 @@ const (
 	PinRoot         = "/sys/fs/bpf/shirudo"
 	DefaultDBPath   = "/var/lib/shirudo/buffer.db"
 	DefaultEnvFile  = "/etc/avelix-shield/.env"
-	CloudflareV4URL = "https://www.cloudflare.com/ips-v4"
 	ListenAddr      = "0.0.0.0:9090"
 )
 
@@ -266,43 +265,6 @@ func initSQLite(path string) (*sql.DB, error) {
 	return db, err
 }
 
-func syncCloudflareCIDRs(allowMap *ebpf.Map) error {
-	if allowMap == nil {
-		return nil
-	}
-	client := &http.Client{Timeout: 8 * time.Second}
-	resp, err := client.Get(CloudflareV4URL)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
-	}
-	role := uint8(1) // ALLOW_ADMIN_FULL so Cloudflare proxy edges are never auto-banned
-	count := 0
-	for _, line := range strings.Split(string(body), "\n") {
-		cidr := strings.TrimSpace(line)
-		if cidr == "" || strings.HasPrefix(cidr, "#") {
-			continue
-		}
-		_, ipNet, err := net.ParseCIDR(cidr)
-		if err != nil || ipNet.IP.To4() == nil {
-			continue
-		}
-		ones, _ := ipNet.Mask.Size()
-		var key [8]byte
-		binary.LittleEndian.PutUint32(key[0:4], uint32(ones))
-		copy(key[4:8], ipNet.IP.To4())
-		if err := allowMap.Put(key, role); err == nil {
-			count++
-		}
-	}
-	log.Printf("[Cloudflare] Synced %d proxy IPv4 CIDRs into allow_v4", count)
-	return nil
-}
-
 func detectSSHPort() uint16 {
 	out, err := exec.Command("ss", "-tlpnH").Output()
 	if err == nil {
@@ -336,19 +298,19 @@ func ensureAllowedPorts(portsMap *ebpf.Map) {
 	}
 }
 
-func readPerCPUStat(statsMap *ebpf.Map, idx uint32) uint64 {
+func readPerCPUStat(statsMap *ebpf.Map, idx uint32) (uint64, error) {
 	var vals []struct {
 		Packets uint64
 		Bytes   uint64
 	}
 	if err := statsMap.Lookup(idx, &vals); err != nil {
-		return 0
+		return 0, err
 	}
 	var sum uint64
 	for _, v := range vals {
 		sum += v.Packets
 	}
-	return sum
+	return sum, nil
 }
 
 func readActiveBans(blMap *ebpf.Map, limit int) []BanEntry {
@@ -743,38 +705,47 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed loading pinned stats map: %v", err)
 	}
-	allowMap, _ := ebpf.LoadPinnedMap(PinRoot+"/allow_v4", nil)
 	portsMap, _ := ebpf.LoadPinnedMap(PinRoot+"/allowed_ports", nil)
 	blMap, _ := ebpf.LoadPinnedMap(PinRoot+"/blacklist_v4", nil)
 
 	ensureAllowedPorts(portsMap)
-	_ = syncCloudflareCIDRs(allowMap)
-
 	var prev map[string]uint64
+	var prevAt time.Time
 	ticker := time.NewTicker(1 * time.Second)
-	cfTicker := time.NewTicker(6 * time.Hour)
 	defer ticker.Stop()
-	defer cfTicker.Stop()
 
 	go func() {
 		for {
 			select {
-			case <-cfTicker.C:
-				_ = syncCloudflareCIDRs(allowMap)
 			case t := <-ticker.C:
 				totals := make(map[string]uint64)
+				statsReadOK := true
 				for idx, name := range statKeys {
-					totals[name] = readPerCPUStat(statsMap, idx)
+					value, err := readPerCPUStat(statsMap, idx)
+					if err != nil {
+						log.Printf("stats map lookup failed for %s; skipping this telemetry interval: %v", name, err)
+						statsReadOK = false
+						break
+					}
+					totals[name] = value
+				}
+				if !statsReadOK {
+					continue
 				}
 				pps := make(map[string]uint64)
 				if prev != nil {
+					elapsed := t.Sub(prevAt).Seconds()
+					if elapsed < 0.5 {
+						elapsed = 0.5
+					}
 					for _, name := range statKeys {
 						if totals[name] >= prev[name] {
-							pps[name] = totals[name] - prev[name]
+							pps[name] = uint64(float64(totals[name]-prev[name]) / elapsed)
 						}
 					}
 				}
 				prev = totals
+				prevAt = t
 
 				dropPPS := pps["malformed_drop"] + pps["blacklist_drop"] + pps["closed_port_drop"] +
 					pps["syn_limit_drop"] + pps["udp_limit_drop"] + pps["icmp_limit_drop"] + pps["global_cap_drop"]
@@ -855,7 +826,9 @@ func main() {
 
 	http.HandleFunc("/api/ddos/health", func(w http.ResponseWriter, r *http.Request) {
 		mu.RLock()
-		ok := latest.XDPAttached
+		xdpOK := latest.XDPAttached
+		tcOK := latest.TCAttached
+		ok := xdpOK && tcOK
 		ifaceName := latest.Iface
 		mu.RUnlock()
 		curCfg := loadHubConfig()
@@ -868,7 +841,8 @@ func main() {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":              map[bool]string{true: "ok", false: "degraded"}[ok],
-			"xdp_attached":        ok,
+			"xdp_attached":        xdpOK,
+			"tc_attached":         tcOK,
 			"iface":               ifaceName,
 			"hub_configured":      curCfg.HubURL != "" && curCfg.APIKey != "",
 			"pending_sync_frames": pendingFrames,

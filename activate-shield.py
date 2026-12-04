@@ -162,7 +162,7 @@ class Activation:
                 if key == "tc":
                     self.set_tc(old, pin)
                 else:
-                    self.set_xdp(new["mode"], pin)
+                    self.set_xdp(old["mode"], pin)
             self.verify(old)
             print("Restored previous hooks:", self.actual(old), flush=True)
         self.pending.unlink()
@@ -204,7 +204,10 @@ class Activation:
             for name in (XDP, TC, "allowed_ports", "allow_v4", "cfg_map"):
                 if not (self.stage / name).exists():
                     raise RuntimeError(f"candidate is missing {name}")
-            run(sys.executable, build / "seed-bpf-maps.py", "--stage",
+            seed_args = [sys.executable, build / "seed-bpf-maps.py", "--stage"]
+            if os.environ.get("AVELIX_BOOTSTRAP_POLICY") == "1":
+                seed_args.append("--bootstrap")
+            run(*seed_args,
                 env={**os.environ, "PIN_DIR": str(self.stage)})
             shutil.copyfile(build / "xdp_ddos.bpf.o", BUNDLE / ".verified-object-next")
             if release(BUNDLE) != version:

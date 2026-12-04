@@ -10,20 +10,24 @@ import http.client
 import http.server
 import json
 import os
+import platform
+import re
 import shutil
 import socket
 import socketserver
 import sqlite3
+import struct
 import subprocess
 import threading
 import time
 import urllib.parse
 
 DEFAULT_ENV_FILE = "/etc/avelix-shield/.env"
+DEFAULT_POLICY_FILE = "/etc/avelix-shield/policy.json"
 DEFAULT_DB_PATH = "/var/lib/avelix/buffer.db"
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 19090
-SHIELD_BUNDLE_SEMVER = "2.6.2"
+SHIELD_BUNDLE_SEMVER = "2.7.2"
 SHIELD_BUNDLE_FILES = (
     "Makefile",
     "activate-shield.py",
@@ -70,11 +74,41 @@ def read_machine_id():
     return socket.gethostname()
 
 
+def detect_server_os():
+    sys_name = (platform.system() or "").strip().lower()
+    if "windows" in sys_name:
+        return "windows"
+    try:
+        if os.path.isfile("/etc/os-release"):
+            with open("/etc/os-release", "r", encoding="utf-8", errors="ignore") as fh:
+                os_id = ""
+                pretty = ""
+                for line in fh:
+                    s = line.strip()
+                    if s.startswith("ID="):
+                        os_id = s.split("=", 1)[1].strip().strip('"').strip("'").lower()
+                    elif s.startswith("PRETTY_NAME="):
+                        pretty = s.split("=", 1)[1].strip().strip('"').strip("'").lower()
+                raw = os_id or pretty
+                for key in ("debian", "ubuntu", "centos", "rocky", "almalinux", "fedora", "alpine", "arch", "rhel", "redhat"):
+                    if key in raw:
+                        return "redhat" if key == "rhel" else key
+    except OSError:
+        pass
+    return sys_name or "linux"
+
+
+SERVER_OS = detect_server_os()
 MACHINE_ID = read_machine_id()
 
 STATE_LOCK = threading.Lock()
 LAST_FRAME = {}
 LAST_SYNC_AT = 0
+POLICY_LOCK = threading.Lock()
+MAP_SYNC_LOCK = threading.Lock()
+LAST_POLICY_HASH = ""
+LAST_DISCOVERED_PORTS = []
+LAST_MC_STATUS = None
 LAST_ERR = ""
 PENDING_DEGRADED_ALERT = None
 SELF_DESTRUCT_LOCK = threading.Lock()
@@ -167,9 +201,9 @@ def read_cpu_sample():
             line = fh.readline().strip()
         parts = [int(x) for x in line.split()[1:]]
         idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
-        return sum(parts), idle
+        return (sum(parts), idle) if parts else None
     except Exception:
-        return 0, 0
+        return None
 
 
 def read_mem_bytes():
@@ -207,7 +241,7 @@ def read_net_bytes(iface):
             tx_b = int(fh.read().strip())
         return rx_b, tx_b
     except Exception:
-        return 0, 0
+        return None
 
 
 def parse_hex_bytes(arr):
@@ -248,12 +282,15 @@ def find_bpftool():
 def dump_bpf_json(path):
     bpftool = find_bpftool()
     if not bpftool:
-        return []
+        raise RuntimeError("bpftool is unavailable")
     try:
         out = subprocess.check_output([bpftool, "-j", "map", "dump", "pinned", path], text=True, timeout=3)
-        return json.loads(out)
-    except Exception:
-        return []
+        rows = json.loads(out)
+        if not isinstance(rows, list):
+            raise ValueError("bpftool map dump did not return a list")
+        return rows
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"failed reading BPF map {path}: {exc}") from exc
 
 
 def read_shirudo_xdp_stats():
@@ -261,12 +298,19 @@ def read_shirudo_xdp_stats():
     pin_leg = "/sys/fs/bpf/shirudo"
     if os.path.exists(pin_xdp + "/stats"):
         mode = "shirudo_xdp"
-        rows = dump_bpf_json(pin_xdp + "/stats")
+        stats_path = pin_xdp + "/stats"
     elif os.path.exists(pin_leg + "/stats"):
         mode = "shirudo"
-        rows = dump_bpf_json(pin_leg + "/stats")
+        stats_path = pin_leg + "/stats"
     else:
-        return "none", {}, []
+        return "error", {}, []
+
+    try:
+        rows = dump_bpf_json(stats_path)
+    except RuntimeError as exc:
+        with STATE_LOCK:
+            globals()["LAST_ERR"] = str(exc)
+        return "error", {}, []
 
     totals = {}
     for row in rows:
@@ -312,7 +356,13 @@ def read_shirudo_xdp_stats():
         4: "BAN_TOTAL_PPS",
         5: "BAN_MALFORMED",
     }
-    for row in dump_bpf_json(bl_path)[:50]:
+    try:
+        ban_rows = dump_bpf_json(bl_path)
+    except RuntimeError as exc:
+        with STATE_LOCK:
+            globals()["LAST_ERR"] = str(exc)
+        return "error", {}, []
+    for row in ban_rows[:50]:
         rmap = reason_map_xdp if mode == "shirudo_xdp" else reason_map_leg
         fmt = row.get("formatted")
         raw_key = fmt.get("key") if isinstance(fmt, dict) else row.get("key")
@@ -605,11 +655,337 @@ def execute_permanent_self_destruct(conn, cfg, reason):
     os._exit(0)
 
 
+def _pack_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val != 0:
+            b |= 0x80
+        out.append(b)
+        if val == 0:
+            break
+    return bytes(out)
+
+
+def _read_varint(sock: socket.socket) -> int:
+    num = 0
+    for i in range(5):
+        chunk = sock.recv(1)
+        if not chunk:
+            raise EOFError("EOF reading varint")
+        b = chunk[0]
+        num |= (b & 0x7F) << (7 * i)
+        if (b & 0x80) == 0:
+            return num
+    raise ValueError("Varint too large")
+
+
+def _extract_mc_motd(desc) -> str:
+    if isinstance(desc, str):
+        return re.sub(r"§.", "", desc).strip()
+    if isinstance(desc, dict):
+        parts = []
+        if isinstance(desc.get("text"), str):
+            parts.append(desc["text"])
+        for extra in desc.get("extra") or []:
+            t = _extract_mc_motd(extra)
+            if t:
+                parts.append(t)
+        return re.sub(r"§.", "", "".join(parts)).strip()
+    return ""
+
+
+def _detect_primary_ipv4() -> str | None:
+    try:
+        out = subprocess.check_output(["ip", "-4", "route", "get", "1.1.1.1"], text=True, timeout=2)
+        m = re.search(r"src\s+(\d+\.\d+\.\d+\.\d+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _probe_mc_java(port: int) -> dict | None:
+    hosts = ["127.0.0.1"]
+    prim = _detect_primary_ipv4()
+    if prim and prim not in hosts:
+        hosts.append(prim)
+    for target_host in hosts:
+        try:
+            with socket.create_connection((target_host, port), timeout=1.2) as sock:
+                sock.settimeout(1.2)
+                host_b = target_host.encode("utf-8")
+                hs_data = (
+                    b"\x00"
+                    + _pack_varint(765)
+                    + _pack_varint(len(host_b))
+                    + host_b
+                    + struct.pack(">H", port)
+                    + b"\x01"
+                )
+                sock.sendall(_pack_varint(len(hs_data)) + hs_data)
+                sock.sendall(b"\x01\x00")
+                _read_varint(sock)  # total packet length
+                pkt_id = _read_varint(sock)
+                if pkt_id != 0:
+                    continue
+                json_len = _read_varint(sock)
+                if json_len <= 0 or json_len > 65536:
+                    continue
+                buf = bytearray()
+                while len(buf) < json_len:
+                    chunk = sock.recv(min(4096, json_len - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                data = json.loads(buf.decode("utf-8", errors="ignore"))
+                players = data.get("players") or {}
+                version = (data.get("version") or {}).get("name") or ""
+                return {
+                    "version": str(version)[:80],
+                    "motd": _extract_mc_motd(data.get("description"))[:140],
+                    "playersOnline": int(players.get("online", 0)) if isinstance(players.get("online"), int) else 0,
+                    "playersMax": int(players.get("max", 0)) if isinstance(players.get("max"), int) else 0,
+                }
+        except Exception:
+            pass
+    return None
+
+
+def _probe_mc_bedrock(port: int) -> dict | None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(1.2)
+            magic = bytes.fromhex("00ffff00fefefefefdfdfdfd12345678")
+            pkt = b"\x01" + struct.pack(">Q", int(time.time() * 1000)) + magic + struct.pack(">Q", 2)
+            sock.sendto(pkt, ("127.0.0.1", port))
+            resp, _ = sock.recvfrom(2048)
+            if len(resp) > 35 and resp[0] == 0x1C:
+                slen = struct.unpack(">H", resp[33:35])[0]
+                text = resp[35:35 + slen].decode("utf-8", errors="ignore")
+                fields = text.split(";")
+                if len(fields) >= 6 and fields[0] in ("MCPE", "MCEE"):
+                    return {
+                        "motd": re.sub(r"§.", "", fields[1]).strip()[:140],
+                        "version": str(fields[3]).strip()[:80],
+                        "playersOnline": int(fields[4]) if fields[4].isdigit() else 0,
+                        "playersMax": int(fields[5]) if fields[5].isdigit() else 0,
+                    }
+    except Exception:
+        pass
+    return None
+
+
+def _load_unlocked_ports_set() -> set[tuple[int, str]]:
+    unlocked: set[tuple[int, str]] = set()
+    try:
+        with open("/var/lib/avelix/ports-snapshot.json", "r", encoding="utf-8") as fh:
+            snap = json.load(fh)
+        for item in snap.get("ports") or []:
+            p = int(item.get("port", 0))
+            pr = int(item.get("proto", 6))
+            unlocked.add((p, "tcp" if pr == 6 else "udp"))
+    except Exception:
+        pass
+    return unlocked
+
+
+def detect_listening_services() -> list[dict]:
+    unlocked_set = _load_unlocked_ports_set()
+    seen: dict[tuple[int, str], str] = {}
+    for flag, proto in (("-ltnp", "tcp"), ("-lunp", "udp")):
+        try:
+            out = subprocess.check_output(["ss", "-H", flag], text=True, timeout=3)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                local = parts[3]
+                if local.startswith("127.") or local.startswith("[::1]"):
+                    continue
+                m = re.search(r":(\d+)$", local)
+                if not m:
+                    continue
+                port = int(m.group(1))
+                is_named_srv = any(tok in line for tok in ("docker-proxy", "java", "wings", "nginx", "caddy", "sshd"))
+                if not ((1 <= port < 32768) or (32768 <= port <= 65535 and is_named_srv)):
+                    continue
+                proc_match = re.search(r'users:\(\("([^"]+)"', line)
+                proc_name = proc_match.group(1) if proc_match else ""
+                key = (port, proto)
+                if key not in seen or (proc_name and not seen[key]):
+                    seen[key] = proc_name[:48]
+        except Exception:
+            pass
+    services = []
+    for (port, proto), proc_name in sorted(seen.items()):
+        services.append(
+            {
+                "port": port,
+                "protocol": proto,
+                "process": proc_name,
+                "unlocked": (port, proto) in unlocked_set,
+            }
+        )
+    return services[:64]
+
+
+def detect_minecraft_server(discovered: list[dict] | None = None) -> dict:
+    discovered = discovered if discovered is not None else detect_listening_services()
+    now_ts = int(time.time())
+    mc_proc_hint = ""
+    try:
+        ps_out = subprocess.check_output(["ps", "-eo", "comm=,args="], text=True, timeout=2)
+        for line in ps_out.splitlines():
+            low = line.lower()
+            if any(tok in low for tok in ("paper", "purpur", "spigot", "waterfall", "velocity", "bungeecord", "minecraft_server", "fabric-server", "forge-", "geyser")):
+                mc_proc_hint = line.strip().split()[0][:48]
+                break
+    except Exception:
+        pass
+
+    java_candidates = [
+        d for d in discovered
+        if d["protocol"] == "tcp" and (
+            25500 <= d["port"] <= 25600
+            or "java" in (d.get("process") or "").lower()
+            or "docker-proxy" in (d.get("process") or "").lower()
+        )
+    ]
+    java_candidates.sort(key=lambda d: (0 if d["port"] == 25565 else 1, d["port"]))
+
+    for cand in java_candidates:
+        info = _probe_mc_java(cand["port"])
+        if info:
+            return {
+                "running": True,
+                "port": cand["port"],
+                "protocol": "tcp",
+                "edition": "java",
+                "processName": cand.get("process") or mc_proc_hint or "java",
+                "version": info["version"],
+                "motd": info["motd"],
+                "playersOnline": info["playersOnline"],
+                "playersMax": info["playersMax"],
+                "checkedAt": now_ts,
+            }
+
+    bedrock_candidates = [
+        d for d in discovered
+        if d["protocol"] == "udp" and d["port"] in (19132, 19133)
+    ]
+    for cand in bedrock_candidates:
+        info = _probe_mc_bedrock(cand["port"])
+        if info or mc_proc_hint or cand.get("process"):
+            return {
+                "running": True,
+                "port": cand["port"],
+                "protocol": "udp",
+                "edition": "bedrock",
+                "processName": cand.get("process") or mc_proc_hint or "bedrock",
+                "version": info["version"] if info else "",
+                "motd": info["motd"] if info else "",
+                "playersOnline": info["playersOnline"] if info else 0,
+                "playersMax": info["playersMax"] if info else 0,
+                "checkedAt": now_ts,
+            }
+
+    if mc_proc_hint:
+        return {
+            "running": True,
+            "port": java_candidates[0]["port"] if java_candidates else None,
+            "protocol": "tcp" if java_candidates else None,
+            "edition": "java",
+            "processName": mc_proc_hint,
+            "version": "",
+            "motd": "Minecraft process running (starting or non-standard status port)",
+            "playersOnline": 0,
+            "playersMax": 0,
+            "checkedAt": now_ts,
+        }
+
+    return {
+        "running": False,
+        "port": None,
+        "protocol": None,
+        "edition": None,
+        "processName": "",
+        "version": "",
+        "motd": "",
+        "playersOnline": 0,
+        "playersMax": 0,
+        "checkedAt": now_ts,
+    }
+
+
+def persist_shield_policy(policy_obj: dict) -> bool:
+    global LAST_POLICY_HASH
+    filter_config = policy_obj.get("filterConfig") if isinstance(policy_obj, dict) else None
+    trusted_ips = filter_config.get("trustedIps", []) if isinstance(filter_config, dict) else None
+    if (not isinstance(policy_obj, dict) or not isinstance(policy_obj.get("portRules"), list)
+            or not isinstance(filter_config, dict)
+            or not isinstance(filter_config.get("autoUnlockPorts"), bool)
+            or not isinstance(trusted_ips, list) or any(not isinstance(ip, str) for ip in trusted_ips)
+            or ("trustCloudflareHttp" in filter_config and not isinstance(filter_config["trustCloudflareHttp"], bool))):
+        raise ValueError("hub shieldPolicy is malformed; expected portRules[] and valid filterConfig")
+    for rule in policy_obj["portRules"]:
+        if (not isinstance(rule, dict) or not isinstance(rule.get("port"), int)
+                or not 1 <= rule["port"] <= 65535 or rule.get("protocol") not in ("tcp", "udp", "both")
+                or not isinstance(rule.get("enabled", True), bool)):
+            raise ValueError("hub shieldPolicy contains an invalid port rule")
+    canonical = json.dumps(policy_obj, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    with POLICY_LOCK:
+        if digest == LAST_POLICY_HASH and os.path.isfile(DEFAULT_POLICY_FILE):
+            return False
+        os.makedirs(os.path.dirname(DEFAULT_POLICY_FILE), exist_ok=True)
+        tmp_path = DEFAULT_POLICY_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(policy_obj, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # Promote only a fully validated, durable policy to the fallback slot.
+        if os.path.isfile(DEFAULT_POLICY_FILE):
+            current = json.load(open(DEFAULT_POLICY_FILE, "r", encoding="utf-8"))
+            if isinstance(current, dict) and isinstance(current.get("portRules"), list) and isinstance(current.get("filterConfig"), dict) and isinstance(current["filterConfig"].get("autoUnlockPorts"), bool):
+                good_tmp = DEFAULT_POLICY_FILE + ".last_good.tmp"
+                with open(good_tmp, "w", encoding="utf-8") as good:
+                    json.dump(current, good, indent=2)
+                    good.flush()
+                    os.fsync(good.fileno())
+                os.replace(good_tmp, DEFAULT_POLICY_FILE + ".last_good")
+        os.replace(tmp_path, DEFAULT_POLICY_FILE)
+        dir_fd = os.open(os.path.dirname(DEFAULT_POLICY_FILE), os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    return True
+
+
 def handle_hub_command(conn, cfg, resp):
-    if isinstance(resp, dict) and resp.get("command") == "SELF_DESTRUCT":
+    if not isinstance(resp, dict):
+        return
+    if resp.get("command") == "SELF_DESTRUCT":
         if verify_self_destruct_signature(cfg["api_key"], resp):
             reason = str(resp.get("reason") or "Revoked by hub")
             execute_permanent_self_destruct(conn, cfg, reason)
+    shield_policy = resp.get("shieldPolicy")
+    try:
+        policy_changed = isinstance(shield_policy, dict) and persist_shield_policy(shield_policy)
+    except (TypeError, ValueError) as exc:
+        with STATE_LOCK:
+            globals()["LAST_ERR"] = f"Hub policy rejected: {exc}"
+            globals()["PENDING_DEGRADED_ALERT"] = {"failureReason": "Shield policy was rejected", "errorLog": str(exc)[-12000:], "timestamp": int(time.time())}
+        return
+    if policy_changed and sync_bpf_maps():
+        services = detect_listening_services()
+        mc = detect_minecraft_server(services)
+        with STATE_LOCK:
+            globals()["LAST_DISCOVERED_PORTS"] = services
+            globals()["LAST_MC_STATUS"] = mc
 
 
 def flush_batch(conn, cfg):
@@ -637,9 +1013,16 @@ def flush_batch(conn, cfg):
             a["bufferedOffline"] = True
         audits.append(a)
 
+    with STATE_LOCK:
+        discovered = list(LAST_DISCOVERED_PORTS)
+        mc_status = dict(LAST_MC_STATUS) if isinstance(LAST_MC_STATUS, dict) else None
+
     payload_obj = {
         "agentVersion": AGENT_VERSION,
+        "serverOs": SERVER_OS,
         "machineId": MACHINE_ID,
+        "discoveredPorts": discovered,
+        "minecraftStatus": mc_status,
         "frames": frames,
         "auditLogs": audits,
     }
@@ -667,12 +1050,20 @@ def heartbeat_loop(conn, iface):
         cfg = load_config()
         if cfg["hub_url"] and cfg["api_key"]:
             try:
+                services = detect_listening_services()
+                mc_status = detect_minecraft_server(services)
+                with STATE_LOCK:
+                    globals()["LAST_DISCOVERED_PORTS"] = services
+                    globals()["LAST_MC_STATUS"] = mc_status
                 hb_body = json.dumps(
                     {
                         "agentVersion": AGENT_VERSION,
+                        "serverOs": SERVER_OS,
                         "machineId": MACHINE_ID,
                         "xdpAttached": check_xdp_attached(iface),
                         "tcAttached": check_tc_attached(iface),
+                        "discoveredPorts": services,
+                        "minecraftStatus": mc_status,
                     }
                 ).encode("utf-8")
                 resp = post_hub_json(cfg["hub_url"], "/api/v1/ddos/heartbeat", cfg["api_key"], hb_body)
@@ -724,10 +1115,37 @@ def sync_loop(conn):
 def sync_bpf_maps():
     seeder = "/opt/avelix-shield/seed-bpf-maps.py"
     if os.path.isdir("/sys/fs/bpf/shirudo") and os.path.isfile(seeder):
-        try:
-            subprocess.run(["python3", seeder], check=False, timeout=5, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+        with MAP_SYNC_LOCK:
+            try:
+                result = subprocess.run(["python3", seeder], check=False, timeout=5, capture_output=True, text=True)
+                if result.returncode != 0:
+                    raise RuntimeError(result.stderr.strip() or f"policy seeder exited {result.returncode}")
+                with open(DEFAULT_POLICY_FILE, "r", encoding="utf-8") as policy_file:
+                    synced = json.load(policy_file)
+                if isinstance(synced, dict):
+                    canonical = json.dumps(synced, sort_keys=True, separators=(",", ":"))
+                    good_tmp = DEFAULT_POLICY_FILE + ".last_good.tmp"
+                    with open(good_tmp, "w", encoding="utf-8") as good:
+                        json.dump(synced, good, indent=2)
+                        good.flush()
+                        os.fsync(good.fileno())
+                    os.replace(good_tmp, DEFAULT_POLICY_FILE + ".last_good")
+                    globals()["LAST_POLICY_HASH"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+                with STATE_LOCK:
+                    globals()["LAST_ERR"] = ""
+                    pending = globals().get("PENDING_DEGRADED_ALERT")
+                    if isinstance(pending, dict) and str(pending.get("failureReason", "")).startswith("BPF policy sync"):
+                        globals()["PENDING_DEGRADED_ALERT"] = None
+                return True
+            except Exception as exc:
+                with STATE_LOCK:
+                    globals()["LAST_ERR"] = f"BPF policy sync failed: {exc}"
+                    globals()["PENDING_DEGRADED_ALERT"] = {"failureReason": "BPF policy sync failed", "errorLog": str(exc)[-12000:], "timestamp": int(time.time())}
+                return False
+    with STATE_LOCK:
+        globals()["LAST_ERR"] = "BPF policy sync unavailable: pinned maps or seeder are missing"
+        globals()["PENDING_DEGRADED_ALERT"] = {"failureReason": "BPF policy sync unavailable", "errorLog": globals()["LAST_ERR"], "timestamp": int(time.time())}
+    return False
 
 
 def run_xdp_auto_recovery(conn, iface):
@@ -787,21 +1205,47 @@ def _trigger_auto_recovery_bg(conn, iface):
 
 
 def collector_loop(conn, iface):
-    global LAST_FRAME
+    global LAST_FRAME, LAST_DISCOVERED_PORTS, LAST_MC_STATUS, LAST_ERR
     sync_bpf_maps()
+    initial_services = detect_listening_services()
+    with STATE_LOCK:
+        LAST_DISCOVERED_PORTS = initial_services
+        LAST_MC_STATUS = detect_minecraft_server(initial_services)
+    prev_listen_sig = tuple((s["port"], s["protocol"]) for s in initial_services)
     auto_recovery_ran_for_degraded = False
     last_seed_mono = time.monotonic()
+    last_mc_probe_mono = last_seed_mono
     prev_rx = prev_pass = prev_drop = None
-    prev_cpu_tot, prev_cpu_idle = read_cpu_sample()
-    prev_net_rx, prev_net_tx = read_net_bytes(iface)
+    prev_cpu_sample = read_cpu_sample()
+    prev_net_sample = read_net_bytes(iface)
+    prev_stats_mono = None
     prev_mono = time.monotonic()
     while True:
         time.sleep(2)
         now = int(time.time())
         now_mono = time.monotonic()
-        if now_mono - last_seed_mono >= 30.0:
+        current_services = detect_listening_services()
+        listen_sig = tuple((s["port"], s["protocol"]) for s in current_services)
+        if listen_sig != prev_listen_sig or (now_mono - last_seed_mono >= 30.0):
             sync_bpf_maps()
+            current_services = detect_listening_services()
+            prev_listen_sig = tuple((s["port"], s["protocol"]) for s in current_services)
             last_seed_mono = now_mono
+            if now_mono - last_mc_probe_mono >= 2.0:
+                mc_now = detect_minecraft_server(current_services)
+                last_mc_probe_mono = now_mono
+                with STATE_LOCK:
+                    LAST_DISCOVERED_PORTS = current_services
+                    LAST_MC_STATUS = mc_now
+            else:
+                with STATE_LOCK:
+                    LAST_DISCOVERED_PORTS = current_services
+        elif now_mono - last_mc_probe_mono >= 10.0:
+            mc_now = detect_minecraft_server(current_services)
+            last_mc_probe_mono = now_mono
+            with STATE_LOCK:
+                LAST_DISCOVERED_PORTS = current_services
+                LAST_MC_STATUS = mc_now
         if check_xdp_attached(iface) and check_tc_attached(iface):
             auto_recovery_ran_for_degraded = False
         elif not auto_recovery_ran_for_degraded:
@@ -810,20 +1254,38 @@ def collector_loop(conn, iface):
         dt = max(now_mono - prev_mono, 0.5)
         prev_mono = now_mono
 
-        cpu_tot, cpu_idle = read_cpu_sample()
-        d_tot = cpu_tot - prev_cpu_tot
-        d_idle = cpu_idle - prev_cpu_idle
-        prev_cpu_tot, prev_cpu_idle = cpu_tot, cpu_idle
-        cpu_pct = round(max(0.0, min(100.0, (1.0 - (d_idle / d_tot)) * 100.0)), 1) if d_tot > 0 else 0.0
+        cpu_sample = read_cpu_sample()
+        net_sample = read_net_bytes(iface)
+        mode, t, bans = read_shirudo_xdp_stats()
+        if cpu_sample is None or net_sample is None or mode in ("none", "error"):
+            with STATE_LOCK:
+                if cpu_sample is None or net_sample is None:
+                    LAST_ERR = "Resource counter read failed; telemetry sample skipped"
+                elif not LAST_ERR:
+                    LAST_ERR = "XDP stats map unavailable; telemetry sample skipped"
+            continue
+        with STATE_LOCK:
+            if LAST_ERR.startswith(("Resource counter read failed", "XDP stats map unavailable", "failed reading BPF map")):
+                LAST_ERR = ""
+
+        cpu_tot, cpu_idle = cpu_sample
+        if prev_cpu_sample is not None:
+            d_tot = cpu_tot - prev_cpu_sample[0]
+            d_idle = cpu_idle - prev_cpu_sample[1]
+            cpu_pct = round(max(0.0, min(100.0, (1.0 - (d_idle / d_tot)) * 100.0)), 1) if d_tot > 0 else 0.0
+        else:
+            cpu_pct = 0.0
+        prev_cpu_sample = cpu_sample
 
         mem_used, mem_total = read_mem_bytes()
         disk_used, disk_total = read_disk_bytes()
-        net_rx, net_tx = read_net_bytes(iface)
-        net_in_bps = round(max(net_rx - prev_net_rx, 0) / dt, 1)
-        net_out_bps = round(max(net_tx - prev_net_tx, 0) / dt, 1)
-        prev_net_rx, prev_net_tx = net_rx, net_tx
-
-        mode, t, bans = read_shirudo_xdp_stats()
+        net_rx, net_tx = net_sample
+        if prev_net_sample is None:
+            net_in_bps = net_out_bps = 0.0
+        else:
+            net_in_bps = round(max(net_rx - prev_net_sample[0], 0) / dt, 1)
+            net_out_bps = round(max(net_tx - prev_net_sample[1], 0) / dt, 1)
+        prev_net_sample = net_sample
         if mode == "shirudo_xdp":
             total_rx = t.get(0, 0)
             syn_drop = t.get(3, 0) + t.get(8, 0) + t.get(10, 0)
@@ -850,13 +1312,15 @@ def collector_loop(conn, iface):
             total_rx = total_pass = total_drop = syn_drop = udp_drop = icmp_drop = 0
             malformed_drop = blacklist_drop = closed_drop = autoban = 0
 
-        if prev_rx is not None:
-            rx_pps = max((total_rx - prev_rx) // 2, 0)
-            pass_pps = max((total_pass - prev_pass) // 2, 0)
-            drop_pps = max((total_drop - prev_drop) // 2, 0)
+        if prev_rx is not None and prev_stats_mono is not None:
+            stats_dt = max(now_mono - prev_stats_mono, 0.5)
+            rx_pps = max(int((total_rx - prev_rx) / stats_dt), 0)
+            pass_pps = max(int((total_pass - prev_pass) / stats_dt), 0)
+            drop_pps = max(int((total_drop - prev_drop) / stats_dt), 0)
         else:
             rx_pps = pass_pps = drop_pps = 0
         prev_rx, prev_pass, prev_drop = total_rx, total_pass, total_drop
+        prev_stats_mono = now_mono
 
         frame = {
             "timestamp": now,
@@ -944,7 +1408,11 @@ def make_handler(conn, iface):
                     "latestStats": frame.get("stats", {}),
                 }
             ).encode("utf-8")
-            self.send_response(200)
+            hooks_ok = frame.get("xdpAttached", False) and frame.get("tcAttached", False)
+            payload_obj = json.loads(payload)
+            payload_obj["status"] = "ok" if hooks_ok and not err else "degraded"
+            payload = json.dumps(payload_obj).encode("utf-8")
+            self.send_response(200 if hooks_ok and not err else 503)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(payload)

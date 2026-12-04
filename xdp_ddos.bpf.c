@@ -719,13 +719,20 @@ int xdp_ddos_shield(struct xdp_md *ctx)
         return XDP_DROP;
     }
 
+    __u8 proxy_web_port = 0;
+    if (allow_role && *allow_role == ALLOW_PROXY_HTTP && proto == IPPROTO_TCP &&
+        (dport == 80 || dport == 443)) {
+        struct port_key proxy_pkey = { .port = dport, .protocol = IPPROTO_TCP };
+        proxy_web_port = bpf_map_lookup_elem(&allowed_ports, &proxy_pkey) != 0;
+    }
+    __u8 per_ip_rate_exempt = allow_role &&
+        (*allow_role == ALLOW_TRUSTED_RATE || proxy_web_port);
+
     if (proto == IPPROTO_UDP && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY)) {
         /* Drop reflection/amplification source ports (DNS/NTP/CLDAP/CoAP/STUN/WSD)
          * and zero-payload UDP packets immediately from pkt #1. */
         if (!is_udp_frag_cont) {
             if (is_udp_bad_pkt) {
-                if (cur_udp >= 3 || cur_udp_bytes >= ban_udp_bytes)
-                    dynamic_ban(src_ip, BAN_UDP_FLOOD, ban_ttl_ns, now, pkt_len);
                 count_stat(STAT_UDP_LIMIT_DROP, pkt_len);
                 return XDP_DROP;
             }
@@ -736,7 +743,7 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             /* Drop unsolicited UDP targeting closed/non-UDP ports starting from packet #1,
              * and blacklist only clear port-scan floods reaching soft_udp_pps. */
             if (!udp_port_allowed) {
-                if (cur_udp >= soft_udp_pps || cur_udp_bytes >= ban_udp_bytes) {
+                if (!per_ip_rate_exempt && (cur_udp >= soft_udp_pps || cur_udp_bytes >= ban_udp_bytes)) {
                     dynamic_ban(src_ip, BAN_UDP_FLOOD, ban_ttl_ns, now, pkt_len);
                     count_stat(STAT_UDP_LIMIT_DROP, pkt_len);
                     return XDP_DROP;
@@ -746,14 +753,14 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             }
         }
 
-        if (cur_udp >= ban_udp_pps || cur_udp_bytes >= ban_udp_bytes) {
+        if (!per_ip_rate_exempt && (cur_udp >= ban_udp_pps || cur_udp_bytes >= ban_udp_bytes)) {
             dynamic_ban(src_ip, BAN_UDP_FLOOD, ban_ttl_ns, now, pkt_len);
             count_stat(STAT_UDP_LIMIT_DROP, pkt_len);
             return XDP_DROP;
         }
     }
 
-    if (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY) {
+    if ((!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY) && !per_ip_rate_exempt) {
         if (cur_syn > ban_syn_pps) {
             dynamic_ban(src_ip, BAN_SYN_FLOOD, ban_ttl_ns, now, pkt_len);
             count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
@@ -805,12 +812,12 @@ int xdp_ddos_shield(struct xdp_md *ctx)
             return XDP_DROP;
         }
 
-        if (is_syn && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY)) {
+        if (is_syn && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY) && !per_ip_rate_exempt) {
             if (!consume_bucket(TB_CLASS_SYN, g_syn_pps, g_syn_burst, 0, pkt_len, now)) {
                 count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
                 return XDP_DROP;
             }
-        } else if (is_unsolicited_tcp && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY)) {
+        } else if (is_unsolicited_tcp && (!allow_role || *allow_role != ALLOW_TCPSHIELD_PROXY) && !per_ip_rate_exempt) {
             if (!consume_bucket(TB_CLASS_ACK, g_ack_pps, g_ack_burst, 0, pkt_len, now)) {
                 count_stat(STAT_SYN_LIMIT_DROP, pkt_len);
                 return XDP_DROP;
