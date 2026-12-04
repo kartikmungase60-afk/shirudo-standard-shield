@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Snapshot & seed Shirudo BPF maps (allowed_ports, allow_v4, cfg_map) before/after XDP attach."""
 
+from __future__ import annotations
+
 import argparse
 import glob
 import json

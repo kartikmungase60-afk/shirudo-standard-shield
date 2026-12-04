@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """AvelixShield local DDoS telemetry collector & offline-buffered SQLite WAL sync agent."""
 
+from __future__ import annotations
+
 import glob
 import hashlib
 import hmac
@@ -21,7 +23,7 @@ DEFAULT_ENV_FILE = "/etc/avelix-shield/.env"
 DEFAULT_DB_PATH = "/var/lib/avelix/buffer.db"
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 DEFAULT_LISTEN_PORT = 19090
-SHIELD_BUNDLE_SEMVER = "2.6.0"
+SHIELD_BUNDLE_SEMVER = "2.6.1"
 SHIELD_BUNDLE_FILES = (
     "Makefile",
     "avelix-shield-agent.py",

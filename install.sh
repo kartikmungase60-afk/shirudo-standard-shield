@@ -138,6 +138,9 @@ fi
 if [ -f /etc/avelix-shield/.env ] && [ -f /opt/avelix-shield/avelix-shield-agent.py ]; then
   $SUDO cp /opt/avelix-shield/avelix-shield-agent.py /usr/local/bin/avelix-shield-agent
   $SUDO chmod 755 /usr/local/bin/avelix-shield-agent
+  if systemctl is-active --quiet avelix-shield-agent; then
+    $SUDO systemctl restart avelix-shield-agent
+  fi
 fi
 
 if [ "$INSTALL_OWNED_STOPPED" -eq 1 ] && [ -f "$STOPPED_FILE" ]; then
